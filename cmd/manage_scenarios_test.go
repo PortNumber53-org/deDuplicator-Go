@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"database/sql/driver"
 	"io"
 	"os"
 	"strings"
@@ -109,23 +110,30 @@ func TestManageServerListEmptyShowsGuidance(t *testing.T) {
 	}
 }
 
+// settingsJSONMatch asserts that a settings argument contains a fragment.
+type settingsJSONMatch string
+
+func (m settingsJSONMatch) Match(value driver.Value) bool {
+	text, ok := value.(string)
+	return ok && strings.Contains(text, string(m))
+}
+
 func TestManagePathAddAndEditUpdateSettings(t *testing.T) {
-	t.Run("path-add writes mapping", func(t *testing.T) {
+	t.Run("path-add writes mapping under a row lock", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		if err != nil {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
 
-		now := time.Now()
-		mock.ExpectQuery("SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \\$1").
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT settings FROM hosts WHERE name = \\$1 FOR UPDATE").
 			WithArgs("Backup1").
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
-				AddRow(1, "Backup1", "backup1.local", "10.0.0.5", "/data", []byte(`{}`), now))
-
-		mock.ExpectExec("UPDATE hosts SET name = \\$2, hostname = \\$3, ip = \\$4, root_path = \\$5, settings = \\$6 WHERE name = \\$1").
-			WithArgs("Backup1", "Backup1", "backup1.local", "10.0.0.5", "/data", sqlmock.AnyArg()).
-			WillReturnResult(sqlmock.NewResult(1, 1))
+			WillReturnRows(sqlmock.NewRows([]string{"settings"}).AddRow([]byte(`{}`)))
+		mock.ExpectExec("UPDATE hosts SET settings = \\$2 WHERE name = \\$1").
+			WithArgs("Backup1", settingsJSONMatch(`"photos":"/data/photos"`)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
 
 		if err := HandleManage(db, []string{"path-add", "Backup1", "photos", "/data/photos"}); err != nil {
 			t.Fatalf("HandleManage path-add error: %v", err)
@@ -142,15 +150,14 @@ func TestManagePathAddAndEditUpdateSettings(t *testing.T) {
 		}
 		defer db.Close()
 
-		now := time.Now()
-		mock.ExpectQuery("SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \\$1").
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT settings FROM hosts WHERE name = \\$1 FOR UPDATE").
 			WithArgs("Backup1").
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
-				AddRow(1, "Backup1", "backup1.local", "10.0.0.5", "/data", []byte(`{"paths":{"photos":"/data/photos"}}`), now))
-
-		mock.ExpectExec("UPDATE hosts SET name = \\$2, hostname = \\$3, ip = \\$4, root_path = \\$5, settings = \\$6 WHERE name = \\$1").
-			WithArgs("Backup1", "Backup1", "backup1.local", "10.0.0.5", "/data", sqlmock.AnyArg()).
-			WillReturnResult(sqlmock.NewResult(1, 1))
+			WillReturnRows(sqlmock.NewRows([]string{"settings"}).AddRow([]byte(`{"paths":{"photos":"/data/photos"}}`)))
+		mock.ExpectExec("UPDATE hosts SET settings = \\$2 WHERE name = \\$1").
+			WithArgs("Backup1", settingsJSONMatch(`"photos":"/mnt/photos"`)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
 
 		if err := HandleManage(db, []string{"path-edit", "Backup1", "photos", "/mnt/photos"}); err != nil {
 			t.Fatalf("HandleManage path-edit error: %v", err)
@@ -168,11 +175,11 @@ func TestManagePathDeleteMissingIsReported(t *testing.T) {
 	}
 	defer db.Close()
 
-	now := time.Now()
-	mock.ExpectQuery("SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \\$1").
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT settings FROM hosts WHERE name = \\$1 FOR UPDATE").
 		WithArgs("Backup1").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
-			AddRow(1, "Backup1", "backup1.local", "10.0.0.5", "/data", []byte(`{"paths":{"photos":"/data/photos"}}`), now))
+		WillReturnRows(sqlmock.NewRows([]string{"settings"}).AddRow([]byte(`{"paths":{"photos":"/data/photos"}}`)))
+	mock.ExpectRollback()
 
 	output := captureStdout(t, func() {
 		if err := HandleManage(db, []string{"path-delete", "Backup1", "docs"}); err != nil {
@@ -195,15 +202,15 @@ func TestManagePathDeleteRemovesFileRowsForDeletedRoot(t *testing.T) {
 	}
 	defer db.Close()
 
-	now := time.Now()
-	mock.ExpectQuery("SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \\$1").
-		WithArgs("Brain").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
-			AddRow(1, "Brain", "brain.local", "10.0.0.10", "", []byte(`{"paths":{"Plex":"/plex/","Storage":"/storage/"}}`), now))
-
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE hosts SET name = \\$2, hostname = \\$3, ip = \\$4, root_path = \\$5, settings = \\$6 WHERE name = \\$1").
-		WithArgs("Brain", "Brain", "brain.local", "10.0.0.10", "", sqlmock.AnyArg()).
+	mock.ExpectQuery("SELECT settings FROM hosts WHERE name = \\$1 FOR UPDATE").
+		WithArgs("Brain").
+		WillReturnRows(sqlmock.NewRows([]string{"settings"}).AddRow([]byte(`{"paths":{"Plex":"/plex/","Storage":"/storage/"}}`)))
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE name = \\$1").
+		WithArgs("Brain").
+		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("brain.local"))
+	mock.ExpectExec("UPDATE hosts SET settings = \\$2 WHERE name = \\$1").
+		WithArgs("Brain", settingsJSONMatch(`"Storage":"/storage/"`)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("DELETE FROM files").
 		WithArgs("brain.local", "/plex/").

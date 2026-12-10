@@ -1,19 +1,24 @@
 package lock
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
 const fallbackLockDir = "/tmp/deduplicator"
 
+// maxAcquireAttempts bounds retries after a stale lock is cleaned.
+const maxAcquireAttempts = 3
+
 type Lock struct {
-	path string
-	flow string
-	file *os.File
+	path     string
+	flow     string
+	acquired bool
 }
 
 // New creates a new Lock instance
@@ -48,9 +53,10 @@ func (l *Lock) cleanStaleLock() error {
 		return err
 	}
 
-	pid, err := strconv.Atoi(string(content))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(content)))
 	if err != nil {
-		// If we can't read the PID, the lock file is invalid
+		// A lock file without a PID cannot name a live process. The lock is
+		// written with its PID already in place, so this file is stale.
 		return os.Remove(l.path)
 	}
 
@@ -61,45 +67,51 @@ func (l *Lock) cleanStaleLock() error {
 	return fmt.Errorf("process is still running (PID: %d)", pid)
 }
 
-// Acquire tries to acquire the lock
+// Acquire tries to acquire the lock.
+//
+// The PID is written to a private file first and then linked into place. The
+// link is atomic, so the lock file never exists with an empty body and a second
+// process cannot mistake a fresh lock for a stale one.
 func (l *Lock) Acquire() error {
 	// Ensure the directory exists
 	if err := os.MkdirAll(filepath.Dir(l.path), 0755); err != nil {
 		return fmt.Errorf("failed to create lock directory: %v", err)
 	}
 
-	// Try to create the lock file
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if err != nil {
-		if os.IsExist(err) {
-			// Lock file exists, check if it's stale
-			if err := l.cleanStaleLock(); err != nil {
-				return fmt.Errorf("another instance of %s flow is already running: %v", l.flow, err)
-			}
-			// Stale lock was cleaned, try to acquire again
-			return l.Acquire()
+	tempPath := filepath.Join(
+		filepath.Dir(l.path),
+		fmt.Sprintf(".%s.%d.tmp", filepath.Base(l.path), os.Getpid()),
+	)
+	if err := os.WriteFile(tempPath, []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
+		return fmt.Errorf("failed to write lock file: %v", err)
+	}
+	defer os.Remove(tempPath)
+
+	for attempt := 0; attempt < maxAcquireAttempts; attempt++ {
+		err := os.Link(tempPath, l.path)
+		if err == nil {
+			l.acquired = true
+			return nil
 		}
-		return fmt.Errorf("failed to create lock file: %v", err)
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("failed to create lock file: %v", err)
+		}
+		if cleanErr := l.cleanStaleLock(); cleanErr != nil {
+			return fmt.Errorf("another instance of %s flow is already running: %v", l.flow, cleanErr)
+		}
 	}
 
-	// Write PID to lock file
-	if _, err := fmt.Fprintf(f, "%d", os.Getpid()); err != nil {
-		f.Close()
-		os.Remove(l.path)
-		return fmt.Errorf("failed to write PID to lock file: %v", err)
-	}
-
-	l.file = f
-	return nil
+	return fmt.Errorf("failed to acquire %s lock after %d attempts", l.flow, maxAcquireAttempts)
 }
 
 // Release releases the lock
 func (l *Lock) Release() error {
-	if l.file != nil {
-		l.file.Close()
-		if err := os.Remove(l.path); err != nil {
-			return fmt.Errorf("failed to remove lock file: %v", err)
-		}
+	if !l.acquired {
+		return nil
+	}
+	l.acquired = false
+	if err := os.Remove(l.path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove lock file: %v", err)
 	}
 	return nil
 }

@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	"deduplicator/db"
 )
+
+// errFriendlyPathNotFound aborts a path edit when the mapping is absent.
+var errFriendlyPathNotFound = errors.New("friendly path not found")
 
 // HandleManage handles the manage command
 func HandleManage(dbConn *sql.DB, args []string) error {
@@ -203,17 +207,14 @@ func HandleManage(dbConn *sql.DB, args []string) error {
 			return nil
 		}
 		serverName, friendly, abs := args[1], args[2], args[3]
-		host, err := db.GetHost(dbConn, serverName)
+		err := db.UpdateHostPaths(dbConn, serverName, func(paths map[string]string) error {
+			paths[friendly] = abs
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("error fetching server: %v", err)
-		}
-		paths, err := host.GetPaths()
-		if err != nil {
-			return fmt.Errorf("error decoding paths: %v", err)
-		}
-		paths[friendly] = abs
-		host.SetPaths(paths)
-		if err := db.UpdateHost(dbConn, host.Name, host.Name, host.Hostname, host.IP, host.RootPath, host.Settings); err != nil {
+			if errors.Is(err, db.ErrHostNotFound) {
+				return fmt.Errorf("error fetching server: %v", err)
+			}
 			return fmt.Errorf("error updating paths: %v", err)
 		}
 		fmt.Printf("Path '%s' added to server '%s'\n", friendly, serverName)
@@ -225,61 +226,16 @@ func HandleManage(dbConn *sql.DB, args []string) error {
 			return nil
 		}
 		serverName, friendly := args[1], args[2]
-		host, err := db.GetHost(dbConn, serverName)
+		removedRoot, deletedRows, found, err := db.DeleteHostPath(dbConn, serverName, friendly)
 		if err != nil {
-			return fmt.Errorf("error fetching server: %v", err)
+			if errors.Is(err, db.ErrHostNotFound) {
+				return fmt.Errorf("error fetching server: %v", err)
+			}
+			return fmt.Errorf("error deleting path: %v", err)
 		}
-		paths, err := host.GetPaths()
-		if err != nil {
-			return fmt.Errorf("error decoding paths: %v", err)
-		}
-		removedRoot, ok := paths[friendly]
-		if !ok {
+		if !found {
 			fmt.Printf("Path '%s' not found for server '%s'\n", friendly, serverName)
 			return nil
-		}
-		delete(paths, friendly)
-		if err := host.SetPaths(paths); err != nil {
-			return fmt.Errorf("error encoding paths: %v", err)
-		}
-
-		tx, err := dbConn.Begin()
-		if err != nil {
-			return fmt.Errorf("error starting path delete transaction: %v", err)
-		}
-		defer tx.Rollback()
-
-		result, err := tx.Exec(`
-			UPDATE hosts
-			SET name = $2, hostname = $3, ip = $4, root_path = $5, settings = $6
-			WHERE name = $1
-		`, host.Name, host.Name, strings.ToLower(host.Hostname), host.IP, host.RootPath, host.Settings)
-		if err != nil {
-			return fmt.Errorf("error updating paths: %v", err)
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("error checking path update result: %v", err)
-		}
-		if rows == 0 {
-			return fmt.Errorf("host not found: %s", host.Name)
-		}
-
-		deleteResult, err := tx.Exec(`
-			DELETE FROM files
-			WHERE LOWER(hostname) = LOWER($1)
-			AND root_folder = $2
-		`, host.Hostname, removedRoot)
-		if err != nil {
-			return fmt.Errorf("error deleting file rows for path '%s': %v", friendly, err)
-		}
-		deletedRows, err := deleteResult.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("error checking deleted file rows: %v", err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("error committing path delete transaction: %v", err)
 		}
 		fmt.Printf("Path '%s' deleted from server '%s'; removed %d file rows rooted at %s\n", friendly, serverName, deletedRows, removedRoot)
 		return nil
@@ -290,21 +246,21 @@ func HandleManage(dbConn *sql.DB, args []string) error {
 			return nil
 		}
 		serverName, friendly, newAbs := args[1], args[2], args[3]
-		host, err := db.GetHost(dbConn, serverName)
-		if err != nil {
-			return fmt.Errorf("error fetching server: %v", err)
-		}
-		paths, err := host.GetPaths()
-		if err != nil {
-			return fmt.Errorf("error decoding paths: %v", err)
-		}
-		if _, ok := paths[friendly]; !ok {
+		err := db.UpdateHostPaths(dbConn, serverName, func(paths map[string]string) error {
+			if _, ok := paths[friendly]; !ok {
+				return errFriendlyPathNotFound
+			}
+			paths[friendly] = newAbs
+			return nil
+		})
+		if errors.Is(err, errFriendlyPathNotFound) {
 			fmt.Printf("Path '%s' not found for server '%s'\n", friendly, serverName)
 			return nil
 		}
-		paths[friendly] = newAbs
-		host.SetPaths(paths)
-		if err := db.UpdateHost(dbConn, host.Name, host.Name, host.Hostname, host.IP, host.RootPath, host.Settings); err != nil {
+		if err != nil {
+			if errors.Is(err, db.ErrHostNotFound) {
+				return fmt.Errorf("error fetching server: %v", err)
+			}
 			return fmt.Errorf("error updating paths: %v", err)
 		}
 		fmt.Printf("Path '%s' updated for server '%s'\n", friendly, serverName)

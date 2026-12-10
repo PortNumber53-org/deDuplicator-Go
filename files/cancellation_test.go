@@ -122,13 +122,13 @@ func TestHashUpgradeCancellationStopsUpdates(t *testing.T) {
 	m.ExpectQuery("FROM hosts").WillReturnRows(cancellationHost(root))
 	m.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 	m.ExpectQuery("SELECT id, path").WillReturnRows(sqlmock.NewRows([]string{"id", "path", "root_folder", "hash"}).AddRow(1, "first", root, "old").AddRow(2, "second", root, "old")).RowsWillBeClosed()
-	m.ExpectExec("UPDATE files").WithArgs(sqlmock.AnyArg(), cancelArgument{cancel}).WillDelayFor(time.Second).WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("UPDATE files").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), cancelArgument{cancel}).WillDelayFor(time.Second).WillReturnResult(sqlmock.NewResult(0, 1))
 	assertCancelled(t, UpgradeStoredHashes(ctx, d, HashUpgradeOptions{Server: "test"}), m)
 }
 
 func TestProcessStdinCancellationUnblocksRead(t *testing.T) {
 	d, m, ctx, cancel := cancellationDB(t)
-	m.ExpectQuery("SELECT name").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("test"))
+	m.ExpectQuery("SELECT hostname").WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("test"))
 	m.ExpectBegin()
 	m.ExpectPrepare("INSERT INTO files")
 	m.ExpectRollback()
@@ -154,7 +154,7 @@ func TestProcessFilesCancellationReleasesFullQueues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m.ExpectQuery("SELECT name").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("test"))
+	m.ExpectQuery("SELECT hostname").WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("test"))
 	m.ExpectQuery("SELECT id, name, root_path").WillReturnRows(sqlmock.NewRows([]string{"id", "name", "root_path"}).AddRow(1, "test", root))
 	m.ExpectBegin()
 	m.ExpectPrepare("INSERT INTO files")
@@ -305,7 +305,7 @@ func TestGroupDedupeCancelledReplicationKeepsAllOriginals(t *testing.T) {
 	}
 	var locations []FileLocation
 	for _, name := range []string{"a", "b"} {
-		locations = append(locations, FileLocation{Hash: "hash", Size: 1, Path: name, Hostname: hostname, HostName: "Local", RootFolder: root, MemberIndex: 0})
+		locations = append(locations, FileLocation{Hash: "hash", Size: 1, Path: name, Hostname: hostname, HostName: "Local", RootFolder: root, MemberIndex: 0, LastHashedAt: sql.NullTime{Time: time.Now().Add(time.Minute), Valid: true}})
 	}
 	m.ExpectQuery("SELECT root_folder, hash").WithArgs(cancelArgument{cancel}, sqlmock.AnyArg(), "/data").WillDelayFor(time.Second).WillReturnRows(sqlmock.NewRows([]string{"root_folder", "hash"}))
 	_, err := processGroupDuplicates(ctx, d, locations, members, 2, GroupDedupeOptions{})

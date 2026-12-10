@@ -21,7 +21,7 @@ import (
 )
 
 // VERSION represents the current version of the deduplicator tool
-const VERSION = "1.5.6"
+const VERSION = "1.6.0"
 
 const (
 	systemConfigPath = "/etc/deDuplicator-Go/config.ini"

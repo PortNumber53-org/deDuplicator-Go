@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ type deduplicatorHTTPServer struct {
 	localHostname        string
 	deleteEnabled        bool
 	deleteDisabledReason string
+	apiToken             string
 }
 
 type fileSearchResult struct {
@@ -67,6 +69,7 @@ type healthResponse struct {
 	LocalHostname        string `json:"localHostname"`
 	DeleteEnabled        bool   `json:"deleteEnabled"`
 	DeleteDisabledReason string `json:"deleteDisabledReason,omitempty"`
+	DeleteAuthRequired   bool   `json:"deleteAuthRequired"`
 }
 
 type serverHostScope struct {
@@ -105,6 +108,13 @@ func HandleServer(ctx context.Context, database *sql.DB, args []string) error {
 	} else if !deleteEnabled {
 		deleteDisabledReason = fmt.Sprintf("delete disabled because this process is running on %s but serving indexed host %s", localHostname, scope.Hostname)
 	}
+	apiToken := serverAPIToken()
+	// Delete must fail closed. Without a token, any client that can reach the
+	// port could delete indexed files, so delete is turned off instead.
+	if deleteEnabled && apiToken == "" {
+		deleteEnabled = false
+		deleteDisabledReason = "delete disabled until DEDUPLICATOR_API_TOKEN is set"
+	}
 	handler := newDeduplicatorHTTPServerWithOptions(deduplicatorHTTPServerOptions{
 		db:                   database,
 		hostname:             scope.Hostname,
@@ -113,6 +123,7 @@ func HandleServer(ctx context.Context, database *sql.DB, args []string) error {
 		localHostname:        localHostname,
 		deleteEnabled:        deleteEnabled,
 		deleteDisabledReason: deleteDisabledReason,
+		apiToken:             apiToken,
 	}).routes()
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -145,6 +156,7 @@ type deduplicatorHTTPServerOptions struct {
 	localHostname        string
 	deleteEnabled        bool
 	deleteDisabledReason string
+	apiToken             string
 }
 
 func newDeduplicatorHTTPServer(database *sql.DB, hostname, uiDir string) *deduplicatorHTTPServer {
@@ -169,6 +181,7 @@ func newDeduplicatorHTTPServerWithOptions(opts deduplicatorHTTPServerOptions) *d
 		localHostname:        strings.ToLower(opts.localHostname),
 		deleteEnabled:        opts.deleteEnabled,
 		deleteDisabledReason: opts.deleteDisabledReason,
+		apiToken:             opts.apiToken,
 	}
 }
 
@@ -242,6 +255,7 @@ func (s *deduplicatorHTTPServer) handleHealth(w http.ResponseWriter, r *http.Req
 		LocalHostname:        s.localHostname,
 		DeleteEnabled:        s.deleteEnabled,
 		DeleteDisabledReason: s.deleteDisabledReason,
+		DeleteAuthRequired:   s.apiToken != "",
 	})
 }
 
@@ -279,6 +293,10 @@ func (s *deduplicatorHTTPServer) handleFileAction(w http.ResponseWriter, r *http
 	}
 	if !s.deleteEnabled {
 		writeAPIError(w, http.StatusForbidden, s.deleteDisabledReason)
+		return
+	}
+	if !s.deleteAuthorized(r) {
+		writeAPIError(w, http.StatusUnauthorized, "missing or invalid API token")
 		return
 	}
 
@@ -379,22 +397,18 @@ func (s *deduplicatorHTTPServer) deleteIndexedFile(ctx context.Context, id int) 
 		FullPath:   fullPath,
 	}
 
-	info, err := os.Lstat(fullPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return deleteFileResponse{}, fmt.Errorf("failed to inspect file %s: %w", fullPath, err)
-		}
-		response.AlreadyMissing = true
-	} else {
-		if !info.Mode().IsRegular() {
-			return deleteFileResponse{}, fmt.Errorf("%w: refusing to delete non-regular file %s", errUnsupportedFileType, fullPath)
-		}
-		if err := os.Remove(fullPath); err != nil {
-			return deleteFileResponse{}, fmt.Errorf("failed to delete file %s: %w", fullPath, err)
-		}
-		response.RemovedFile = true
+	// Inspect the file before touching the index. An unsafe or special file
+	// must be refused without changing any row.
+	info, statErr := os.Lstat(fullPath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return deleteFileResponse{}, fmt.Errorf("failed to inspect file %s: %w", fullPath, statErr)
+	}
+	if statErr == nil && !info.Mode().IsRegular() {
+		return deleteFileResponse{}, fmt.Errorf("%w: refusing to delete non-regular file %s", errUnsupportedFileType, fullPath)
 	}
 
+	// Remove the index row first, then the file. If the removal fails the row
+	// is put back, so the index never keeps a row for a file that is gone.
 	result, err := s.db.ExecContext(ctx, `DELETE FROM files WHERE id = $1 AND LOWER(hostname) = LOWER($2)`, id, s.hostname)
 	if err != nil {
 		return deleteFileResponse{}, err
@@ -404,7 +418,42 @@ func (s *deduplicatorHTTPServer) deleteIndexedFile(ctx context.Context, id int) 
 		return deleteFileResponse{}, err
 	}
 	response.RemovedDB = rowsAffected > 0
+
+	if statErr != nil {
+		response.AlreadyMissing = true
+		return response, nil
+	}
+
+	if err := os.Remove(fullPath); err != nil {
+		_, _ = s.db.ExecContext(context.Background(), `
+			INSERT INTO files (id, path, hostname, size, hash, root_folder, last_hashed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			ON CONFLICT DO NOTHING
+		`, row.ID, row.Path, row.Hostname, size, hash, row.RootFolder, lastHashedAt)
+		return deleteFileResponse{}, fmt.Errorf("failed to delete file %s: %w", fullPath, err)
+	}
+	response.RemovedFile = true
 	return response, nil
+}
+
+// serverAPIToken returns the optional shared secret for delete requests.
+func serverAPIToken() string {
+	return strings.TrimSpace(os.Getenv("DEDUPLICATOR_API_TOKEN"))
+}
+
+// deleteAuthorized accepts the token from X-Api-Token or a Bearer header.
+// When no token is configured, delete keeps the old open behaviour.
+func (s *deduplicatorHTTPServer) deleteAuthorized(r *http.Request) bool {
+	if s.apiToken == "" {
+		return true
+	}
+	token := strings.TrimSpace(r.Header.Get("X-Api-Token"))
+	if token == "" {
+		if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			token = strings.TrimSpace(bearer)
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.apiToken)) == 1
 }
 
 func scanFileSearchResult(scanner interface {

@@ -52,7 +52,7 @@ The deduplicator tool provides several commands to help you manage duplicate fil
     - `move-dupes`: Move this host's duplicate files to a per-host target directory
       - Options:
         - `--target DIR`: Target directory to move duplicates under `<target>/<host>/` (required)
-        - `--dry-run`: Show what would be moved without making changes (default)
+        - `--dry-run`: Show what would be moved without making changes (default: false; files are moved when omitted)
         - `--min-size SIZE`: Minimum file size to consider (e.g., "1M", "1.5G", "500K")
     - `hash`: Calculate and update file hashes in the database
       - Options:
@@ -178,6 +178,7 @@ RABBITMQ_USER=        # RabbitMQ username
 RABBITMQ_PASSWORD=    # RabbitMQ password
 RABBITMQ_QUEUE=dedup_backup  # RabbitMQ queue name (default: dedup_backup)
 DEDUPLICATOR_LOCK_DIR=/var/lock/deduplicator  # Override lock directory (default: /tmp/deduplicator)
+DEDUPLICATOR_API_TOKEN=                      # Required to enable delete actions in server mode
 LOCAL_MIGRATE_LOCK_DIR=/var/lock/deduplicator # Back-compat lock dir override for migrations
 ```
 
@@ -198,6 +199,7 @@ Typical workflow:
 
 - The tool uses file locking to prevent concurrent modifications
 - Each command that modifies the database acquires an exclusive lock
+- Destructive file commands also take a database-wide lock, so two hosts cannot prune, import, mirror or move duplicates at the same time
 - The `.env` file is optional but recommended for database configuration
 - When moving duplicate files, the tool keeps the file in the directory with the most unique files
 
@@ -263,7 +265,7 @@ deduplicator server --addr 0.0.0.0:19111 --host Brain --ui-dir web/dist
 deduplicator server --addr 0.0.0.0:9090
 ```
 
-Delete actions are scoped to the current host and remove the local filesystem file before deleting the matching database row.
+Delete actions are scoped to the current host. Delete is enabled only when `DEDUPLICATOR_API_TOKEN` is set; without it, the server runs read-only and says so at start-up. Send the token as `Authorization: Bearer <token>` or `X-Api-Token: <token>`. The server deletes the database row first and puts it back if the local file cannot be removed.
 
 For backend hot reload during local development, install Air with `go install github.com/air-verse/air@latest` and run `air`. Air listens on `0.0.0.0:19111`; Vite listens on `0.0.0.0:19110` and proxies `/api` to Go. On a MacBook or other non-indexed dev machine, server mode falls back to read-only search across all indexed hosts; use `DEDUPLICATOR_SERVER_HOST=Brain air` to narrow search to one indexed host.
 
@@ -295,6 +297,9 @@ deduplicator files hash --renew
 
 # Retry files that previously timed out
 deduplicator files hash --retry-problematic
+
+# Process only 100 files in this run
+deduplicator files hash --count 100
 ```
 
 ### Find Duplicates
@@ -307,6 +312,7 @@ deduplicator files list-dupes --count 10
 
 # List duplicates larger than 1GB
 deduplicator files list-dupes --min-size 1G
+
 
 # Legacy current-host move path
 deduplicator files list-dupes --dest /backup/dupes --run

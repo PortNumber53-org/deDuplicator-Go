@@ -387,7 +387,7 @@ Options:
 	{
 		Name:        "files hash",
 		Description: "Calculate and store file hashes for the current host",
-		Usage:       "files hash [--force] [--renew] [--retry-problematic] [--full-hash] [--large-first] [--path PATH]",
+		Usage:       "files hash [--force] [--renew] [--retry-problematic] [--full-hash] [--large-first] [--path PATH] [--count N]",
 		Help: `Calculate and store file hashes for deduplication (host is inferred from OS hostname).
 
 Options:
@@ -397,6 +397,7 @@ Options:
   --full-hash          Hash full contents for all eligible files
   --large-first        Process larger files before smaller files
   --path PATH          Friendly path or absolute root folder to process first (repeatable)
+  --count N            Process only N files (0 = unlimited)
 
 By default, only files whose size appears more than once on the host are hashed.
 Use --full-hash --force to rehash every file for the current host.`,
@@ -407,6 +408,7 @@ Use --full-hash --force to rehash every file for the current host.`,
 			"deduplicator files hash --large-first",
 			"deduplicator files hash --path Photos --path Videos",
 			"deduplicator files hash --retry-problematic",
+			"deduplicator files hash --count 100",
 		},
 	},
 	{

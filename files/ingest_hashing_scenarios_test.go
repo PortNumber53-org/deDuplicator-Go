@@ -41,7 +41,7 @@ func TestProcessStdinOnlyInsertsRegularFiles(t *testing.T) {
 	hostname, _ := os.Hostname()
 	lower := strings.ToLower(hostname)
 
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(lower).
 		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("host-row"))
 

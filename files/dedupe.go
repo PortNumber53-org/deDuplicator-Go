@@ -12,7 +12,12 @@ import (
 	"strings"
 )
 
-// DedupFiles deduplicates files by moving them to a destination directory
+// DedupFiles deduplicates files by moving them to a destination directory.
+//
+// The copy in the most populated directory stays; every other copy of the same
+// hash and size is moved under DestDir. Sources are resolved from each row's
+// root_folder, with the legacy hosts.root_path used only as a fallback. An
+// archived file is never overwritten: a free name is chosen instead.
 func DedupFiles(ctx context.Context, db *sql.DB, opts DedupeOptions) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
 	if err := ctx.Err(); err != nil {
@@ -63,16 +68,21 @@ func DedupFiles(ctx context.Context, db *sql.DB, opts DedupeOptions) (resultErr 
 		return err
 	}
 
-	// Get root path for current host
+	// Get the legacy root path for current host. It is only used for rows that
+	// carry no root_folder of their own. Lookups use the canonical hostname,
+	// the same key the rest of the tool stores in files.hostname.
 	var rootPath string
 	err = db.QueryRowContext(ctx, `
 		SELECT root_path 
 		FROM hosts 
-		WHERE LOWER(name) = LOWER($1)
+		WHERE LOWER(hostname) = LOWER($1)
 	`, hostname).Scan(&rootPath)
 	if err != nil {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("no host found for hostname %s, please add it using 'dedupe manage add'", hostname)
 		}
 		return fmt.Errorf("error getting root path: %v", err)
 	}
@@ -91,19 +101,22 @@ func DedupFiles(ctx context.Context, db *sql.DB, opts DedupeOptions) (resultErr 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Skip if any file is in destination directory
+		// Skip a group that already lives under the destination tree. The
+		// comparison uses the resolved full path, because files.path is
+		// relative to the row's root_folder.
 		if opts.IgnoreDestDir {
 			inDest := false
-			for _, path := range group.Files {
+			for i := range group.Files {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if strings.HasPrefix(path, opts.DestDir) {
+				if pathWithinDir(opts.DestDir, duplicateGroupFilePath(group, i, rootPath)) {
 					inDest = true
 					break
 				}
 			}
 			if inDest {
+				fmt.Printf("Skipping hash %s: a copy is already under %s\n", group.Hash, opts.DestDir)
 				continue
 			}
 		}
@@ -118,7 +131,7 @@ func DedupFiles(ctx context.Context, db *sql.DB, opts DedupeOptions) (resultErr 
 				return err
 			}
 			fmt.Printf("\033[90m  %s (%s)\033[0m\n",
-				group.Files[i],
+				duplicateGroupFilePath(group, i, rootPath),
 				group.Hosts[i])
 		}
 		savings := group.Size * int64(len(group.Files)-1)
@@ -150,6 +163,44 @@ func DedupFiles(ctx context.Context, db *sql.DB, opts DedupeOptions) (resultErr 
 	return nil
 }
 
+// duplicateGroupFilePath resolves the on-disk path of one duplicate row. Stored
+// absolute paths win; otherwise root_folder is the base, then the legacy host
+// root path.
+func duplicateGroupFilePath(group DuplicateGroup, index int, fallbackRoot string) string {
+	rootFolder := ""
+	if index < len(group.RootFolders) {
+		rootFolder = group.RootFolders[index]
+	}
+	return joinRootAndPath(rootFolder, fallbackRoot, group.Files[index])
+}
+
+func joinRootAndPath(rootFolder, fallbackRoot, storedPath string) string {
+	if filepath.IsAbs(storedPath) {
+		return filepath.Clean(storedPath)
+	}
+	base := strings.TrimSpace(rootFolder)
+	if base == "" {
+		base = strings.TrimSpace(fallbackRoot)
+	}
+	if base == "" {
+		return filepath.Clean(storedPath)
+	}
+	return filepath.Join(base, storedPath)
+}
+
+// pathWithinDir reports whether path is dir or sits inside it.
+func pathWithinDir(dir, path string) bool {
+	dir = filepath.Clean(strings.TrimSpace(dir))
+	if dir == "" || dir == "." || !filepath.IsAbs(dir) {
+		return false
+	}
+	path = filepath.Clean(path)
+	if path == dir {
+		return true
+	}
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
+}
+
 // deduplicateGroup handles the deduplication of a single group of duplicate files
 func deduplicateGroup(group DuplicateGroup, rootPath string, opts DedupeOptions, db *sql.DB) error {
 	return deduplicateGroupContext(context.Background(), group, rootPath, opts, db)
@@ -164,74 +215,87 @@ func deduplicateGroupContext(ctx context.Context, group DuplicateGroup, rootPath
 		return nil // Nothing to deduplicate
 	}
 
-	// Create a slice to store files with their parent directory counts
 	type fileInfo struct {
 		path           string
+		fullPath       string
 		host           string
+		rootFolder     string
 		parentDirCount int
 	}
 	files := make([]fileInfo, len(group.Files))
 
-	// Count files in parent directories
-	for i, path := range group.Files {
+	// Count files in the directory of each resolved source path.
+	for i := range group.Files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Construct full path by joining root path and relative path
-		fullPath := filepath.Join(rootPath, path)
+		rootFolder := ""
+		if i < len(group.RootFolders) {
+			rootFolder = group.RootFolders[i]
+		}
+		fullPath := joinRootAndPath(rootFolder, rootPath, group.Files[i])
 		parentDir := filepath.Dir(fullPath)
 		entries, err := os.ReadDir(parentDir)
+		fileCount := 0
 		if err != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			// If directory doesn't exist, assign count of 0
 			log.Printf("Warning: Could not read directory %s: %v", parentDir, err)
-			files[i] = fileInfo{
-				path:           path,
-				host:           group.Hosts[i],
-				parentDirCount: 0,
-			}
-			continue
-		}
-
-		// Count only files (not directories)
-		fileCount := 0
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !entry.IsDir() {
-				fileCount++
+		} else {
+			// Count only files (not directories)
+			for _, entry := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !entry.IsDir() {
+					fileCount++
+				}
 			}
 		}
 
 		files[i] = fileInfo{
-			path:           path,
+			path:           group.Files[i],
+			fullPath:       fullPath,
 			host:           group.Hosts[i],
+			rootFolder:     rootFolder,
 			parentDirCount: fileCount,
 		}
 	}
 
-	// Sort files by parent directory count (ascending)
-	// This puts files from least populated directories first
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].parentDirCount < files[j].parentDirCount
+	// Sort files by parent directory count (ascending), with stable tie
+	// breakers so two runs keep the same copy.
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].parentDirCount != files[j].parentDirCount {
+			return files[i].parentDirCount < files[j].parentDirCount
+		}
+		if files[i].host != files[j].host {
+			return files[i].host < files[j].host
+		}
+		return files[i].path < files[j].path
 	})
 
 	// Keep the last file (from most populated directory) and move the rest
+	keeper := files[len(files)-1]
+	if _, err := os.Stat(keeper.fullPath); err != nil {
+		log.Printf("Warning: keeper %s cannot be read (%v); skipping hash %s", keeper.fullPath, err, group.Hash)
+		fmt.Printf("\nNot touching hash %s: keeper %s is not readable\n", group.Hash, keeper.fullPath)
+		return nil
+	}
+
 	fmt.Printf("\nHash: %s (size: %s)\n", group.Hash, formatBytes(group.Size))
 	fmt.Printf("Keeping: %s (%s) [parent dir has %d files]\n",
-		files[len(files)-1].path,
-		files[len(files)-1].host,
-		files[len(files)-1].parentDirCount)
+		keeper.path,
+		keeper.host,
+		keeper.parentDirCount)
 
 	// Move all files except the last one (which is from the most populated directory)
 	for i := 0; i < len(files)-1; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sourcePath := filepath.Join(rootPath, files[i].path)
+		sourcePath := files[i].fullPath
 
 		// Skip if source file doesn't exist
 		if _, err := os.Stat(sourcePath); os.IsNotExist(err) {
@@ -246,11 +310,19 @@ func deduplicateGroupContext(ctx context.Context, group DuplicateGroup, rootPath
 			// Remove leading slash if present
 			targetPath = strings.TrimPrefix(targetPath, "/")
 		}
-		targetPath = filepath.Join(opts.DestDir, targetPath)
-		targetDir := filepath.Dir(targetPath)
+		targetPath = filepath.Join(opts.DestDir, archiveRelativePath(targetPath))
+		if filepath.Clean(targetPath) == filepath.Clean(sourcePath) {
+			log.Printf("Warning: refusing to move %s onto itself", sourcePath)
+			continue
+		}
+		freeTarget, err := freeArchiveTarget(targetPath)
+		if err != nil {
+			return err
+		}
+		targetDir := filepath.Dir(freeTarget)
 
 		fmt.Printf("Moving: %s (%s) [parent dir has %d files]\n  -> %s\n",
-			sourcePath, files[i].host, files[i].parentDirCount, targetPath)
+			sourcePath, files[i].host, files[i].parentDirCount, freeTarget)
 
 		// Create target directory
 		if err := ctx.Err(); err != nil {
@@ -268,15 +340,12 @@ func deduplicateGroupContext(ctx context.Context, group DuplicateGroup, rootPath
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := os.Rename(sourcePath, targetPath)
-		if err != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		renameErr := os.Rename(sourcePath, freeTarget)
+		if renameErr != nil {
 			// If rename fails due to cross-device link, use rsync
-			if strings.Contains(err.Error(), "invalid cross-device link") {
+			if strings.Contains(renameErr.Error(), "invalid cross-device link") {
 				// Use rsync to copy the file
-				cmd := exec.CommandContext(ctx, "rsync", "-a", "--remove-source-files", sourcePath, targetPath)
+				cmd := exec.CommandContext(ctx, "rsync", "-a", "--remove-source-files", sourcePath, freeTarget)
 				output, err := cmd.CombinedOutput()
 				if err != nil {
 					if err := ctx.Err(); err != nil {
@@ -286,17 +355,17 @@ func deduplicateGroupContext(ctx context.Context, group DuplicateGroup, rootPath
 				}
 			} else {
 				// If it's another error, return it
-				return fmt.Errorf("error moving file %s: %v", sourcePath, err)
+				return fmt.Errorf("error moving file %s: %v", sourcePath, renameErr)
 			}
 		}
 
 		// Delete the file from the database
 		_, err = db.ExecContext(ctx, `
 			DELETE FROM files
-			WHERE path = $1 AND host_id = (
-				SELECT id FROM hosts WHERE LOWER(hostname) = LOWER($2)
-			)
-		`, files[i].path, files[i].host)
+			WHERE path = $1
+			AND LOWER(hostname) = LOWER($2)
+			AND COALESCE(root_folder, '') = $3
+		`, files[i].path, files[i].host, files[i].rootFolder)
 		if err != nil {
 			if err := ctx.Err(); err != nil {
 				return err

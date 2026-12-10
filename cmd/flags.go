@@ -69,6 +69,12 @@ func CreateFlagSets(version string) map[string]*flag.FlagSet {
 	filesHashUpgradeCmd.Bool("help", false, "Show help for files hash-upgrade command")
 	flagSets["files-hash-upgrade"] = filesHashUpgradeCmd
 
+	// Update command flags. The update path parses this set, so it must exist;
+	// before this entry was added, `deduplicator update` crashed on a nil set.
+	updateCmd := flag.NewFlagSet("update", flag.ContinueOnError)
+	updateCmd.Bool("help", false, "Show help for update command")
+	flagSets["update"] = updateCmd
+
 	// Manage command flags
 	manageCmd := flag.NewFlagSet("manage", flag.ContinueOnError)
 	manageCmd.Bool("help", false, "Show help for manage command")

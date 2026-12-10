@@ -4,11 +4,46 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	"deduplicator/migrations"
 )
+
+const (
+	upMigrationSuffix   = ".up.sql"
+	downMigrationSuffix = ".down.sql"
+)
+
+// migrationNames returns the embedded migration file names that end with the
+// given suffix, sorted in lexicographic order.
+func migrationNames(suffix string) ([]string, error) {
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		return nil, fmt.Errorf("error listing embedded migrations: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if !strings.HasSuffix(entry.Name(), suffix) {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func readMigration(name string) (string, error) {
+	content, err := migrations.FS.ReadFile(name)
+	if err != nil {
+		return "", fmt.Errorf("error reading embedded migration %s: %v", name, err)
+	}
+	return string(content), nil
+}
 
 // MigrateDatabase handles database migrations
 func MigrateDatabase(db *sql.DB) error {
@@ -20,25 +55,26 @@ func MigrateDatabase(db *sql.DB) error {
 		return fmt.Errorf("error creating migrations table: %v", err)
 	}
 
-	// Get list of migration files
-	files, err := filepath.Glob("migrations/*.sql")
+	// Migration files are embedded in the binary, so the working directory
+	// does not matter.
+	files, err := migrationNames(upMigrationSuffix)
 	if err != nil {
-		return fmt.Errorf("error finding migration files: %v", err)
+		return err
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no embedded up migrations found")
 	}
 
 	// Apply each migration
-	for _, file := range files {
-		filename := filepath.Base(file)
-		if strings.HasSuffix(filename, ".up.sql") {
-			applied, err := isMigrationApplied(db, filename)
-			if err != nil {
-				return fmt.Errorf("error checking migration status: %v", err)
-			}
+	for _, filename := range files {
+		applied, err := isMigrationApplied(db, filename)
+		if err != nil {
+			return fmt.Errorf("error checking migration status: %v", err)
+		}
 
-			if !applied {
-				if err := applyMigration(db, file, filename); err != nil {
-					return fmt.Errorf("error applying migration %s: %v", filename, err)
-				}
+		if !applied {
+			if err := applyMigration(db, filename); err != nil {
+				return fmt.Errorf("error applying migration %s: %v", filename, err)
 			}
 		}
 	}
@@ -66,8 +102,8 @@ func isMigrationApplied(db *sql.DB, filename string) (bool, error) {
 	return exists, err
 }
 
-func applyMigration(db *sql.DB, filepath, filename string) error {
-	content, err := os.ReadFile(filepath)
+func applyMigration(db *sql.DB, filename string) error {
+	content, err := readMigration(filename)
 	if err != nil {
 		return err
 	}
@@ -80,7 +116,7 @@ func applyMigration(db *sql.DB, filepath, filename string) error {
 	defer tx.Rollback()
 
 	// Apply the migration
-	if _, err := tx.Exec(string(content)); err != nil {
+	if _, err := tx.Exec(content); err != nil {
 		return err
 	}
 
@@ -103,12 +139,13 @@ func RollbackLastMigration(db *sql.DB) error {
 	log.Println("Rolling back last migration...")
 	start := time.Now()
 
-	// Get the last applied migration
+	// Get the last applied migration. id breaks ties when two migrations were
+	// recorded with the same timestamp.
 	var filename string
 	err := db.QueryRow(`
 		SELECT filename 
 		FROM migrations 
-		ORDER BY applied_at DESC 
+		ORDER BY applied_at DESC, id DESC 
 		LIMIT 1
 	`).Scan(&filename)
 
@@ -120,11 +157,11 @@ func RollbackLastMigration(db *sql.DB) error {
 		return fmt.Errorf("error getting last migration: %v", err)
 	}
 
-	// Get the corresponding down migration file
-	downFile := strings.Replace(filename, ".up.sql", ".down.sql", 1)
-	content, err := os.ReadFile(filepath.Join("migrations", downFile))
+	// Get the corresponding down migration file from the embedded files.
+	downFile := strings.Replace(filename, upMigrationSuffix, downMigrationSuffix, 1)
+	content, err := readMigration(downFile)
 	if err != nil {
-		return fmt.Errorf("error reading down migration %s: %v", downFile, err)
+		return fmt.Errorf("no down migration for %s: %v", filename, err)
 	}
 
 	// Begin transaction
@@ -135,7 +172,7 @@ func RollbackLastMigration(db *sql.DB) error {
 	defer tx.Rollback()
 
 	// Apply the down migration
-	if _, err := tx.Exec(string(content)); err != nil {
+	if _, err := tx.Exec(content); err != nil {
 		return err
 	}
 
@@ -155,10 +192,10 @@ func RollbackLastMigration(db *sql.DB) error {
 
 // StatusMigrations prints the status of all migrations (applied, pending, or missing)
 func StatusMigrations(db *sql.DB) error {
-	// List all .up.sql migration files
-	files, err := filepath.Glob("migrations/*.up.sql")
+	// List all embedded .up.sql migration files
+	files, err := migrationNames(upMigrationSuffix)
 	if err != nil {
-		return fmt.Errorf("error finding migration files: %v", err)
+		return err
 	}
 
 	// Query all applied migrations from DB
@@ -176,30 +213,30 @@ func StatusMigrations(db *sql.DB) error {
 		}
 		applied[fname] = true
 	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("error iterating migration rows: %v", err)
+	}
 
 	fmt.Println("Migration Status:")
 	fmt.Println("------------------")
 	// Track which applied migrations are missing from code
+	known := make(map[string]bool, len(files))
+	for _, file := range files {
+		known[file] = true
+	}
 	appliedButMissing := make([]string, 0)
 	for fname := range applied {
-		found := false
-		for _, f := range files {
-			if filepath.Base(f) == fname {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !known[fname] {
 			appliedButMissing = append(appliedButMissing, fname)
 		}
 	}
+	sort.Strings(appliedButMissing)
 
 	for _, file := range files {
-		base := filepath.Base(file)
-		if applied[base] {
-			fmt.Printf("[applied] %s\n", base)
+		if applied[file] {
+			fmt.Printf("[applied] %s\n", file)
 		} else {
-			fmt.Printf("[pending] %s\n", base)
+			fmt.Printf("[pending] %s\n", file)
 		}
 	}
 	for _, missing := range appliedButMissing {

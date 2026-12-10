@@ -367,7 +367,7 @@ func TestHashFilesProcessesFullHashLargeFirstCombination(t *testing.T) {
 		WithArgs("backup1.local").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 
-	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = NOW\(\)\s+WHERE id = \$2`
+	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = \$2\s+WHERE id = \$3`
 	mock.ExpectPrepare(`(?s)UPDATE files\s+SET hash = 'TIMEOUT_ERROR', last_hashed_at = NOW\(\)\s+WHERE id = \$1`)
 	mock.ExpectPrepare(`(?s)UPDATE files\s+SET hash = 'HASH_ERROR', last_hashed_at = NOW\(\)\s+WHERE id = \$1`)
 
@@ -380,11 +380,11 @@ func TestHashFilesProcessesFullHashLargeFirstCombination(t *testing.T) {
 
 	mock.ExpectPrepare(updateRe).
 		ExpectExec().
-		WithArgs(firstExpectedHash, 1).
+		WithArgs(firstExpectedHash, sqlmock.AnyArg(), 1).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectPrepare(updateRe).
 		ExpectExec().
-		WithArgs(secondExpectedHash, 2).
+		WithArgs(secondExpectedHash, sqlmock.AnyArg(), 2).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err = HashFiles(context.Background(), db, HashOptions{
@@ -441,7 +441,7 @@ func TestHashFilesProcessesPrioritizedFriendlyPathFirst(t *testing.T) {
 		WithArgs("backup1.local").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 
-	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = NOW\(\)\s+WHERE id = \$2`
+	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = \$2\s+WHERE id = \$3`
 	mock.ExpectPrepare(`(?s)UPDATE files\s+SET hash = 'TIMEOUT_ERROR', last_hashed_at = NOW\(\)\s+WHERE id = \$1`)
 	mock.ExpectPrepare(`(?s)UPDATE files\s+SET hash = 'HASH_ERROR', last_hashed_at = NOW\(\)\s+WHERE id = \$1`)
 
@@ -454,11 +454,11 @@ func TestHashFilesProcessesPrioritizedFriendlyPathFirst(t *testing.T) {
 
 	mock.ExpectPrepare(updateRe).
 		ExpectExec().
-		WithArgs(priorityHash, 2).
+		WithArgs(priorityHash, sqlmock.AnyArg(), 2).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectPrepare(updateRe).
 		ExpectExec().
-		WithArgs(otherHash, 1).
+		WithArgs(otherHash, sqlmock.AnyArg(), 1).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err = HashFiles(context.Background(), db, HashOptions{
@@ -554,23 +554,29 @@ func TestListProblematicFiles(t *testing.T) {
 	}
 	defer db.Close()
 
-	hostRows := sqlmock.NewRows([]string{"root_path"}).
-		AddRow("/test/path")
-	mock.ExpectQuery(`SELECT root_path FROM hosts WHERE LOWER\(name\) = LOWER\(\$1\)`).
-		WithArgs("testhost").
+	hostRows := sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
+		AddRow(1, "Brain", "brain.lan", "", "/test/path", []byte(`{}`), time.Now())
+	mock.ExpectQuery(`SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \$1`).
+		WithArgs("Brain").
 		WillReturnRows(hostRows)
 
 	now := time.Now()
-	fileRows := sqlmock.NewRows([]string{"id", "dbPath", "size", "last_hashed_at"}).
+	fileRows := sqlmock.NewRows([]string{"id", "path", "size", "last_hashed_at"}).
 		AddRow(1, "problem1.txt", 1024*1024, now).
 		AddRow(2, "problem2.txt", 1024*1024*1024, now.Add(-24*time.Hour))
-	mock.ExpectQuery(`SELECT id, dbPath, size, last_hashed_at FROM files WHERE LOWER\(hostname\) = LOWER\(\$1\) AND hash = 'TIMEOUT_ERROR' ORDER BY last_hashed_at DESC`).
-		WithArgs("testhost").
+	mock.ExpectQuery(`SELECT id, path, size, last_hashed_at FROM files WHERE LOWER\(hostname\) = LOWER\(\$1\) AND hash = 'TIMEOUT_ERROR' ORDER BY last_hashed_at DESC`).
+		WithArgs("brain.lan").
 		WillReturnRows(fileRows)
 
-	err = ListProblematicFiles(context.Background(), db, "testhost")
+	// files.hostname holds the canonical hostname, not the friendly name.
+	output := captureStdout(t, func() {
+		err = ListProblematicFiles(context.Background(), db, "Brain")
+	})
 	if err != nil {
 		t.Errorf("ListProblematicFiles returned error: %v", err)
+	}
+	if !strings.Contains(output, "problem1.txt") || !strings.Contains(output, "Found 2 problematic files") {
+		t.Errorf("expected problematic files in output, got: %s", output)
 	}
 
 	// Verify all expectations were met
@@ -586,7 +592,10 @@ func TestListProblematicFilesHostNotFound(t *testing.T) {
 	}
 	defer db.Close()
 
-	mock.ExpectQuery(`SELECT root_path FROM hosts WHERE LOWER\(name\) = LOWER\(\$1\)`).
+	mock.ExpectQuery(`SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \$1`).
+		WithArgs("nonexistent").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE LOWER\(hostname\) = LOWER\(\$1\)`).
 		WithArgs("nonexistent").
 		WillReturnError(sql.ErrNoRows)
 
@@ -610,20 +619,25 @@ func TestListProblematicFilesNoResults(t *testing.T) {
 	}
 	defer db.Close()
 
-	hostRows := sqlmock.NewRows([]string{"root_path"}).
-		AddRow("/test/path")
-	mock.ExpectQuery(`SELECT root_path FROM hosts WHERE LOWER\(name\) = LOWER\(\$1\)`).
-		WithArgs("testhost").
+	hostRows := sqlmock.NewRows([]string{"id", "name", "hostname", "ip", "root_path", "settings", "created_at"}).
+		AddRow(1, "Brain", "brain.lan", "", "/test/path", []byte(`{}`), time.Now())
+	mock.ExpectQuery(`SELECT id, name, hostname, ip, root_path, settings, created_at FROM hosts WHERE name = \$1`).
+		WithArgs("Brain").
 		WillReturnRows(hostRows)
 
-	fileRows := sqlmock.NewRows([]string{"id", "dbPath", "size", "last_hashed_at"})
-	mock.ExpectQuery(`SELECT id, dbPath, size, last_hashed_at FROM files WHERE LOWER\(hostname\) = LOWER\(\$1\) AND hash = 'TIMEOUT_ERROR' ORDER BY last_hashed_at DESC`).
-		WithArgs("testhost").
+	fileRows := sqlmock.NewRows([]string{"id", "path", "size", "last_hashed_at"})
+	mock.ExpectQuery(`SELECT id, path, size, last_hashed_at FROM files WHERE LOWER\(hostname\) = LOWER\(\$1\) AND hash = 'TIMEOUT_ERROR' ORDER BY last_hashed_at DESC`).
+		WithArgs("brain.lan").
 		WillReturnRows(fileRows)
 
-	err = ListProblematicFiles(context.Background(), db, "testhost")
+	output := captureStdout(t, func() {
+		err = ListProblematicFiles(context.Background(), db, "Brain")
+	})
 	if err != nil {
 		t.Errorf("ListProblematicFiles returned error: %v", err)
+	}
+	if !strings.Contains(output, "No problematic files found") {
+		t.Errorf("expected empty result message, got: %s", output)
 	}
 
 	// Verify all expectations were met
@@ -659,7 +673,7 @@ func TestHashFilesDatabaseCancellation(t *testing.T) {
 				if stage == "count" {
 					count.WillDelayFor(5 * time.Second)
 				} else {
-					updateRE := `UPDATE files SET hash = \$1, last_hashed_at = NOW\(\) WHERE id = \$2`
+					updateRE := `UPDATE files SET hash = \$1, last_hashed_at = \$2 WHERE id = \$3`
 					errorRE := `UPDATE files SET hash = 'HASH_ERROR', last_hashed_at = NOW\(\) WHERE id = \$1`
 					prep := mock.ExpectPrepare(updateRE)
 					if stage == "prepare" {

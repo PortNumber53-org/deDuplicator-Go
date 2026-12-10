@@ -31,11 +31,11 @@ func TestFindDuplicateGroupsRespectsFiltersAndOrdering(t *testing.T) {
 		WithArgs(lower).
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
-	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-		AddRow("hash-b", "/data/b1", "host-a", int64(2*1024*1024)).
-		AddRow("hash-b", "/data/b2", "host-a", int64(2*1024*1024)).
-		AddRow("hash-a", "/data/a1", "host-a", int64(1024*1024)).
-		AddRow("hash-a", "/data/a2", "host-a", int64(1024*1024))
+	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+		AddRow("hash-b", "/data/b1", "host-a", int64(2*1024*1024), "").
+		AddRow("hash-b", "/data/b2", "host-a", int64(2*1024*1024), "").
+		AddRow("hash-a", "/data/a1", "host-a", int64(1024*1024), "").
+		AddRow("hash-a", "/data/a2", "host-a", int64(1024*1024), "")
 
 	mock.ExpectQuery(`(?s)WITH duplicates.*size >= \$2.*LIMIT \$3.*JOIN files.*ORDER BY d.total_size DESC`).
 		WithArgs("host-a", int64(1048576), 2).
@@ -74,11 +74,11 @@ func TestFindDuplicateGroupsSeparatesSameHashDifferentSizes(t *testing.T) {
 		WithArgs(lower).
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
-	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-		AddRow("same-hash", "/data/a1", "host-a", int64(10)).
-		AddRow("same-hash", "/data/a2", "host-a", int64(10)).
-		AddRow("same-hash", "/data/b1", "host-a", int64(20)).
-		AddRow("same-hash", "/data/b2", "host-a", int64(20))
+	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+		AddRow("same-hash", "/data/a1", "host-a", int64(10), "").
+		AddRow("same-hash", "/data/a2", "host-a", int64(10), "").
+		AddRow("same-hash", "/data/b1", "host-a", int64(20), "").
+		AddRow("same-hash", "/data/b2", "host-a", int64(20), "")
 
 	mock.ExpectQuery(`(?s)WITH duplicates.*GROUP BY hash, size.*JOIN files f ON f.hash = d.hash AND f.size = d.size`).
 		WithArgs("host-a").
@@ -107,11 +107,11 @@ func TestFindDuplicateGroupsAcrossHostsWhenHostnameEmpty(t *testing.T) {
 	}
 	defer db.Close()
 
-	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-		AddRow("hash-a", "movie.mkv", "pinky", int64(10*1024*1024*1024)).
-		AddRow("hash-a", "movie.mkv", "rpi4", int64(10*1024*1024*1024)).
-		AddRow("hash-b", "backup.tar", "brain", int64(12*1024*1024*1024)).
-		AddRow("hash-b", "backup.tar", "pinky", int64(12*1024*1024*1024))
+	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+		AddRow("hash-a", "movie.mkv", "pinky", int64(10*1024*1024*1024), "").
+		AddRow("hash-a", "movie.mkv", "rpi4", int64(10*1024*1024*1024), "").
+		AddRow("hash-b", "backup.tar", "brain", int64(12*1024*1024*1024), "").
+		AddRow("hash-b", "backup.tar", "pinky", int64(12*1024*1024*1024), "")
 
 	mock.ExpectQuery(`(?s)WITH duplicates.*WHERE hash IS NOT NULL.*AND hash NOT IN \('TIMEOUT_ERROR', 'HASH_ERROR'\).*AND size >= \$1.*GROUP BY hash, size.*HAVING COUNT\(\*\) > 1.*LIMIT \$2.*JOIN files f ON f.hash = d.hash AND f.size = d.size.*ORDER BY d.total_size DESC, d.hash, d.size, f.hostname, f.path`).
 		WithArgs(int64(10*1024*1024*1024), 5).
@@ -153,11 +153,11 @@ func TestDedupFilesDryRunHandlesSameHashDifferentSizes(t *testing.T) {
 		WithArgs(lower).
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
-	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-		AddRow("partial-hash", "small-a.bin", "host-a", int64(10)).
-		AddRow("partial-hash", "small-b.bin", "host-a", int64(10)).
-		AddRow("partial-hash", "large-a.bin", "host-a", int64(20)).
-		AddRow("partial-hash", "large-b.bin", "host-a", int64(20))
+	dupRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+		AddRow("partial-hash", "small-a.bin", "host-a", int64(10), "").
+		AddRow("partial-hash", "small-b.bin", "host-a", int64(10), "").
+		AddRow("partial-hash", "large-a.bin", "host-a", int64(20), "").
+		AddRow("partial-hash", "large-b.bin", "host-a", int64(20), "")
 
 	mock.ExpectQuery(`(?s)WITH duplicates.*GROUP BY hash, size.*JOIN files f ON f.hash = d.hash AND f.size = d.size`).
 		WithArgs("host-a").
@@ -209,9 +209,9 @@ func TestDedupFilesDryRunSkipsMoves(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
 	mock.ExpectQuery("WITH duplicates AS").
-		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-			AddRow("h", "a/file1.txt", "host-a", int64(10)).
-			AddRow("h", "a/file2.txt", "host-a", int64(10)))
+		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+			AddRow("h", "a/file1.txt", "host-a", int64(10), "").
+			AddRow("h", "a/file2.txt", "host-a", int64(10), ""))
 
 	mock.ExpectQuery("SELECT root_path").
 		WithArgs(lower).
@@ -277,16 +277,16 @@ func TestDedupFilesMovesAndDeletesFromDB(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
 	mock.ExpectQuery("WITH duplicates AS").
-		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-			AddRow("hash1", strings.TrimPrefix(moveFile, root+string(os.PathSeparator)), "host-a", int64(4)).
-			AddRow("hash1", strings.TrimPrefix(keepFile, root+string(os.PathSeparator)), "host-a", int64(4)))
+		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+			AddRow("hash1", strings.TrimPrefix(moveFile, root+string(os.PathSeparator)), "host-a", int64(4), root).
+			AddRow("hash1", strings.TrimPrefix(keepFile, root+string(os.PathSeparator)), "host-a", int64(4), root))
 
 	mock.ExpectQuery("SELECT root_path").
 		WithArgs(lower).
 		WillReturnRows(sqlmock.NewRows([]string{"root_path"}).AddRow(root))
 
 	mock.ExpectExec("DELETE FROM files").
-		WithArgs(strings.TrimPrefix(moveFile, root+string(os.PathSeparator)), "host-a").
+		WithArgs(strings.TrimPrefix(moveFile, root+string(os.PathSeparator)), "host-a", root).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err = DedupFiles(context.Background(), db, DedupeOptions{
@@ -334,9 +334,9 @@ func TestDedupFilesSkipsGroupWithDestPrefix(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("host-a"))
 
 	mock.ExpectQuery("WITH duplicates AS").
-		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size"}).
-			AddRow("hash1", filepath.Join(destDir, "inside.txt"), "host-a", int64(1)).
-			AddRow("hash1", "/other/outside.txt", "host-a", int64(1)))
+		WillReturnRows(sqlmock.NewRows([]string{"hash", "path", "hostname", "size", "root_folder"}).
+			AddRow("hash1", filepath.Join(destDir, "inside.txt"), "host-a", int64(1), "").
+			AddRow("hash1", "/other/outside.txt", "host-a", int64(1), ""))
 
 	mock.ExpectQuery("SELECT root_path").
 		WithArgs(lower).

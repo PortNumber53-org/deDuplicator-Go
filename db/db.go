@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,9 @@ import (
 
 	_ "github.com/lib/pq"
 )
+
+// ErrHostNotFound is returned when a host name does not exist in the database.
+var ErrHostNotFound = errors.New("host not found")
 
 type Host struct {
 	ID        int
@@ -70,51 +74,136 @@ func (h *Host) SetPaths(paths map[string]string) error {
 	return nil
 }
 
-func CreateDatabase(db *sql.DB, force bool) error {
-	if force {
-		fmt.Println("Force flag enabled: dropping existing tables...")
-		_, err := db.Exec(`DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS hosts`)
-		if err != nil {
-			return fmt.Errorf("error dropping tables: %v", err)
+// UpdateHostPaths serializes the read-modify-write cycle of a host's settings
+// JSON. The host row is locked for the duration of the transaction, so two
+// concurrent edits cannot lose one another.
+func UpdateHostPaths(db *sql.DB, hostName string, mutate func(map[string]string) error) error {
+	if mutate == nil {
+		return fmt.Errorf("path update callback is required")
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("error starting path update transaction: %v", err)
+	}
+	defer tx.Rollback()
+
+	// Scan NULL settings safely: settings JSONB is nullable in old rows.
+	var settings sql.NullString
+	err = tx.QueryRow(`SELECT settings FROM hosts WHERE name = $1 FOR UPDATE`, hostName).Scan(&settings)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("%w: %s", ErrHostNotFound, hostName)
+	}
+	if err != nil {
+		return fmt.Errorf("error locking host '%s': %v", hostName, err)
+	}
+
+	paths := map[string]string{}
+	if settings.Valid && strings.TrimSpace(settings.String) != "" {
+		var hp HostPaths
+		if err := json.Unmarshal([]byte(settings.String), &hp); err != nil {
+			return fmt.Errorf("error decoding settings for host '%s': %v", hostName, err)
+		}
+		if hp.Paths != nil {
+			paths = hp.Paths
 		}
 	}
 
-	fmt.Println("Creating hosts table...")
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS hosts (
-			id SERIAL PRIMARY KEY,
-			name TEXT NOT NULL UNIQUE,
-			hostname TEXT NOT NULL,
-			ip TEXT,
-			root_path TEXT NOT NULL,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-		)
-	`)
-	if err != nil {
-		return fmt.Errorf("error creating hosts table: %v", err)
+	if err := mutate(paths); err != nil {
+		return err
 	}
 
-	fmt.Println("Creating files table...")
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS files (
-			id SERIAL PRIMARY KEY,
-			path TEXT NOT NULL,
-			hostname TEXT NOT NULL,
-			hash TEXT,
-			size BIGINT,
-			last_hashed_at TIMESTAMP,
-			updated_at TIMESTAMP,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			UNIQUE(path, hostname),
-			FOREIGN KEY (hostname) REFERENCES hosts(hostname)
-		)
-	`)
+	encoded, err := json.Marshal(HostPaths{Paths: paths})
 	if err != nil {
-		return fmt.Errorf("error creating files table: %v", err)
+		return fmt.Errorf("error encoding settings for host '%s': %v", hostName, err)
 	}
 
-	fmt.Println("Database setup completed successfully")
+	result, err := tx.Exec(`UPDATE hosts SET settings = $2 WHERE name = $1`, hostName, string(encoded))
+	if err != nil {
+		return fmt.Errorf("error updating paths for host '%s': %v", hostName, err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("error checking path update result: %v", err)
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("%w: %s", ErrHostNotFound, hostName)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("error committing path update transaction: %v", err)
+	}
 	return nil
+}
+
+// DeleteHostPath removes a friendly path from a host's settings JSON and
+// deletes the file rows rooted at that path, in one locked transaction. It
+// returns the removed root folder, the number of deleted file rows, and
+// whether the path existed.
+func DeleteHostPath(db *sql.DB, hostName, friendlyPath string) (string, int64, bool, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error starting path delete transaction: %v", err)
+	}
+	defer tx.Rollback()
+
+	var settings sql.NullString
+	err = tx.QueryRow(`SELECT settings FROM hosts WHERE name = $1 FOR UPDATE`, hostName).Scan(&settings)
+	if err == sql.ErrNoRows {
+		return "", 0, false, fmt.Errorf("%w: %s", ErrHostNotFound, hostName)
+	}
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error locking host '%s': %v", hostName, err)
+	}
+
+	paths := map[string]string{}
+	if settings.Valid && strings.TrimSpace(settings.String) != "" {
+		var hp HostPaths
+		if err := json.Unmarshal([]byte(settings.String), &hp); err != nil {
+			return "", 0, false, fmt.Errorf("error decoding settings for host '%s': %v", hostName, err)
+		}
+		if hp.Paths != nil {
+			paths = hp.Paths
+		}
+	}
+
+	removedRoot, ok := paths[friendlyPath]
+	if !ok {
+		return "", 0, false, nil
+	}
+	delete(paths, friendlyPath)
+
+	encoded, err := json.Marshal(HostPaths{Paths: paths})
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error encoding settings for host '%s': %v", hostName, err)
+	}
+
+	var hostname string
+	if err := tx.QueryRow(`SELECT hostname FROM hosts WHERE name = $1`, hostName).Scan(&hostname); err != nil {
+		return "", 0, false, fmt.Errorf("error reading hostname for '%s': %v", hostName, err)
+	}
+
+	if _, err := tx.Exec(`UPDATE hosts SET settings = $2 WHERE name = $1`, hostName, string(encoded)); err != nil {
+		return "", 0, false, fmt.Errorf("error updating paths: %v", err)
+	}
+
+	deleteResult, err := tx.Exec(`
+		DELETE FROM files
+		WHERE LOWER(hostname) = LOWER($1)
+		AND root_folder = $2
+	`, hostname, removedRoot)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error deleting file rows for path '%s': %v", friendlyPath, err)
+	}
+	deletedRows, err := deleteResult.RowsAffected()
+	if err != nil {
+		return "", 0, false, fmt.Errorf("error checking deleted file rows: %v", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", 0, false, fmt.Errorf("error committing path delete transaction: %v", err)
+	}
+	return removedRoot, deletedRows, true, nil
 }
 
 // AddHost adds a new host to the database

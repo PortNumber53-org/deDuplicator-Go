@@ -15,6 +15,18 @@ import (
 	"github.com/schollz/progressbar/v3"
 )
 
+// stdinUpsertFileSQL records a file and clears a stored hash when the file
+// size changed, so a stale hash can never be used for duplicate decisions.
+const stdinUpsertFileSQL = `
+		INSERT INTO files (path, hostname, size)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (path, hostname)
+		DO UPDATE SET
+			size = EXCLUDED.size,
+			hash = CASE WHEN files.size IS DISTINCT FROM EXCLUDED.size THEN NULL ELSE files.hash END,
+			last_hashed_at = CASE WHEN files.size IS DISTINCT FROM EXCLUDED.size THEN NULL ELSE files.last_hashed_at END
+	`
+
 // ProcessStdin processes a list of files from standard input and adds them to the database
 func ProcessStdin(ctx context.Context, db *sql.DB) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
@@ -37,7 +49,7 @@ func ProcessStdin(ctx context.Context, db *sql.DB) (resultErr error) {
 	// Find host in database by hostname (case-insensitive)
 	var hostName string
 	err = db.QueryRowContext(ctx, `
-		SELECT name
+		SELECT hostname
 		FROM hosts
 		WHERE LOWER(hostname) = LOWER($1)
 	`, hostname).Scan(&hostName)
@@ -63,12 +75,7 @@ func ProcessStdin(ctx context.Context, db *sql.DB) (resultErr error) {
 	defer tx.Rollback()
 
 	// Prepare statement for batch inserts
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (path, hostname, size)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (path, hostname) 
-		DO UPDATE SET size = EXCLUDED.size
-	`)
+	stmt, err := tx.PrepareContext(ctx, stdinUpsertFileSQL)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -183,7 +190,7 @@ func ProcessFiles(ctx context.Context, db *sql.DB, dir string, opts FindOptions)
 	// Find host in database by hostname (case-insensitive)
 	var hostName string
 	err = db.QueryRowContext(ctx, `
-		SELECT name
+		SELECT hostname
 		FROM hosts
 		WHERE LOWER(hostname) = LOWER($1)
 	`, hostname).Scan(&hostName)

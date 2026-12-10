@@ -3,13 +3,28 @@ package files
 import (
 	"context"
 	"database/sql"
-	"deduplicator/db"
 	"fmt"
-	"github.com/schollz/progressbar/v3"
 	"log"
 	"os"
 	"path/filepath"
+
+	"deduplicator/db"
+
+	"github.com/schollz/progressbar/v3"
 )
+
+// findUpsertFileSQL records a file and clears a stored hash when the file size
+// changed, so dedupe-group can never trust a hash for new content.
+const findUpsertFileSQL = `
+			INSERT INTO files (path, hostname, size, root_folder)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (path, hostname)
+			DO UPDATE SET
+				size = EXCLUDED.size,
+				root_folder = EXCLUDED.root_folder,
+				hash = CASE WHEN files.size IS DISTINCT FROM EXCLUDED.size THEN NULL ELSE files.hash END,
+				last_hashed_at = CASE WHEN files.size IS DISTINCT FROM EXCLUDED.size THEN NULL ELSE files.last_hashed_at END
+		`
 
 // FindFiles indexes regular files, committing complete batches of 1000.
 // Cancellation rolls back the unfinished batch.
@@ -20,7 +35,7 @@ func FindFiles(ctx context.Context, sqldb *sql.DB, opts FindOptions) (resultErr 
 	}
 	host, err := db.GetHostContext(ctx, sqldb, opts.Server)
 	if err != nil {
-		return err
+		return fmt.Errorf("server not found: %s", opts.Server)
 	}
 	paths, err := host.GetPaths()
 	if err != nil {
@@ -52,9 +67,7 @@ func FindFiles(ctx context.Context, sqldb *sql.DB, opts FindOptions) (resultErr 
 		if err != nil {
 			return err
 		}
-		stmt, err = tx.PrepareContext(ctx, `INSERT INTO files (path, hostname, size, root_folder)
-   VALUES ($1, $2, $3, $4) ON CONFLICT (path, hostname)
-   DO UPDATE SET size = EXCLUDED.size, root_folder = EXCLUDED.root_folder`)
+		stmt, err = tx.PrepareContext(ctx, findUpsertFileSQL)
 		return err
 	}
 	if err := startBatch(); err != nil {

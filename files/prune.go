@@ -251,7 +251,14 @@ func PruneNonExistentFiles(ctx context.Context, sqldb *sql.DB, opts PruneOptions
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// Could not stat the file for any reason – treat as non-existent
+			if !os.IsNotExist(err) {
+				// A permission or I/O error does not prove the file is gone.
+				// Keep the row and report it, otherwise a temporary problem
+				// would erase the index for a path that still exists.
+				logging.ErrorLogger.Printf("Warning: keeping entry for %s: cannot check file: %v", dbPath, err)
+				bar.Add(1)
+				continue
+			}
 			_, err = stmt.ExecContext(ctx, id)
 			if err != nil {
 				if err := ctx.Err(); err != nil {

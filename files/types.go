@@ -53,6 +53,7 @@ type HashOptions struct {
 	FullHash         bool     // hash all eligible files instead of only duplicate-size candidates
 	LargeFirst       bool     // process larger files before smaller files
 	Paths            []string // friendly path names or absolute root folders to process first
+	Count            int      // process at most this many files (0 = no limit)
 }
 
 // HashUpgradeOptions represents options for upgrading stored hashes to full-file hashes.

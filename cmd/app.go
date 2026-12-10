@@ -137,16 +137,37 @@ func (a *App) HandleCommand(ctx context.Context, args []string) error {
 		}
 	}
 
-	// Acquire flow-specific lock before proceeding
+	// Acquire flow-specific lock before proceeding. A held lock now returns a
+	// clear error instead of panicking.
 	var lockFile *lock.Lock
+	acquireLock := func(flow string) error {
+		candidate := lock.New(flow)
+		if err := candidate.Acquire(); err != nil {
+			return fmt.Errorf("cannot start %s: %v", flow, err)
+		}
+		lockFile = candidate
+		return nil
+	}
 	switch args[1] {
 	case "migrate", "createdb", "update", "hash":
-		lockFile = lock.MustAcquire(args[1])
+		if err := acquireLock(args[1]); err != nil {
+			return err
+		}
 		defer lockFile.Release()
 	case "files":
-		if len(args) > 2 && args[2] == "prune" {
-			lockFile = lock.MustAcquire("prune")
-			defer lockFile.Release()
+		if len(args) > 2 {
+			switch args[2] {
+			case "prune":
+				if err := acquireLock("prune"); err != nil {
+					return err
+				}
+				defer lockFile.Release()
+			case "hash", "hash-upgrade":
+				if err := acquireLock(args[2]); err != nil {
+					return err
+				}
+				defer lockFile.Release()
+			}
 		}
 	}
 
@@ -156,17 +177,45 @@ func (a *App) HandleCommand(ctx context.Context, args []string) error {
 	}
 	defer a.db.Close()
 
+	// Destructive file operations also take a database-wide lock. The lock
+	// files above protect this machine only; group commands change files on
+	// other hosts, so runs must be serialized through the shared database.
+	if args[1] == "files" && len(args) > 2 && needsOperationLock(args[2], args[3:]) {
+		opLock, err := acquireOperationLock(ctx, a.db)
+		if err != nil {
+			return err
+		}
+		defer opLock.release()
+	}
+
 	// Execute command
 	switch args[1] {
 	case "migrate":
 		return HandleMigrate(a.db, args[2:])
 	case "createdb":
 		log.Println("Warning: createdb command is deprecated, please use 'migrate up' instead")
-		return db.CreateDatabase(a.db, false) // TODO: Add force flag support
+		force := false
+		for _, arg := range args[2:] {
+			if arg == "--force" || arg == "-force" {
+				force = true
+			}
+		}
+		if force {
+			return db.ResetDatabase(a.db)
+		}
+		// createdb now uses the same migrations as migrate up, so the two
+		// commands can no longer create different schemas.
+		return db.MigrateDatabase(a.db)
+	case "hash":
+		log.Println("Warning: hash command is deprecated, please use 'files hash' instead")
+		return HandleFiles(ctx, a.db, append([]string{"hash"}, args[2:]...))
 	case "update":
 		// Parse update command flags
 		flags := CreateFlagSets(a.version)
 		updateCmd := flags["update"]
+		if updateCmd == nil {
+			return fmt.Errorf("update command flags are not configured")
+		}
 		if err := updateCmd.Parse(args[2:]); err != nil {
 			return fmt.Errorf("error parsing update command flags: %v", err)
 		}

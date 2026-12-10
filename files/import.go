@@ -226,8 +226,15 @@ func ImportFiles(ctx context.Context, database *sql.DB, opts ImportOptions) (res
 
 		// Handle duplicate files if DuplicateDir is specified
 		if targetExists && opts.DuplicateDir != "" {
-			// Create the duplicate directory path by appending the relative path
-			duplicatePath := filepath.Join(opts.DuplicateDir, relPath)
+			// Create the duplicate directory path by appending the relative
+			// path. A free name is chosen so an older duplicate is never
+			// overwritten by a later import.
+			duplicatePath, err := freeArchiveTarget(filepath.Join(opts.DuplicateDir, relPath))
+			if err != nil {
+				fmt.Printf("Error choosing duplicate path for %s: %v\n", path, err)
+				errorCount++
+				return nil
+			}
 			duplicateDir := filepath.Dir(duplicatePath)
 
 			if opts.DryRun {
@@ -311,7 +318,6 @@ func ImportFiles(ctx context.Context, database *sql.DB, opts ImportOptions) (res
 				errorCount++
 				return nil
 			}
-			transferTotalSize += info.Size()
 
 			// Check if file with this hash already exists for this host
 			var existingCount int
@@ -331,7 +337,12 @@ func ImportFiles(ctx context.Context, database *sql.DB, opts ImportOptions) (res
 
 			if existingCount > 0 {
 				if opts.DuplicateDir != "" {
-					duplicatePath := filepath.Join(opts.DuplicateDir, relPath)
+					duplicatePath, err := freeArchiveTarget(filepath.Join(opts.DuplicateDir, relPath))
+					if err != nil {
+						fmt.Printf("Error choosing duplicate path for %s: %v\n", path, err)
+						errorCount++
+						return nil
+					}
 					duplicateDir := filepath.Dir(duplicatePath)
 
 					if opts.DryRun {
@@ -443,18 +454,27 @@ func ImportFiles(ctx context.Context, database *sql.DB, opts ImportOptions) (res
 				return nil
 			}
 
+			transferTotalSize += info.Size()
+
 			if opts.RemoveSource {
-				removedCount++
+				// rsync removes the source only after a good transfer.
+				if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
+					removedCount++
+				} else {
+					fmt.Printf("Warning: source file still exists after transfer: %s\n", path)
+				}
 			}
 
 			// Debug output: print query and parameters with canonical hostname
 			logging.InfoLogger.Printf("INSERT INTO files (path, size, hash, hostname) VALUES ('%s', %d, '%s', '%s')", targetPath, info.Size(), hash, dbHostName)
-			// Add file to database using canonical hostname
+			// Add file to database using canonical hostname. The hash was just
+			// calculated from the transferred bytes, so record when it was
+			// taken; dedupe-group uses that timestamp to trust the hash.
 			_, err = database.ExecContext(ctx, `
-				INSERT INTO files (path, size, hash, hostname)
-				VALUES ($1, $2, $3, $4)
+				INSERT INTO files (path, size, hash, hostname, last_hashed_at)
+				VALUES ($1, $2, $3, $4, NOW())
 				ON CONFLICT (path, hostname) DO UPDATE
-				SET size = $2, hash = $3
+				SET size = $2, hash = $3, last_hashed_at = NOW()
 			`, targetPath, info.Size(), hash, dbHostName)
 			if err != nil {
 				if err := ctx.Err(); err != nil {

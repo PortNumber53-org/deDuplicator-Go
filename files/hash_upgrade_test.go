@@ -48,9 +48,9 @@ func TestUpgradeStoredHashesUpdatesOnlyChangedHashes(t *testing.T) {
 		WithArgs("backup1.local").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 
-	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = NOW\(\)\s+WHERE id = \$2`
+	updateRe := `(?s)UPDATE files\s+SET hash = \$1, last_hashed_at = \$2\s+WHERE id = \$3`
 	mock.ExpectExec(updateRe).
-		WithArgs(changedFullHash, 1).
+		WithArgs(changedFullHash, sqlmock.AnyArg(), 1).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	fileRows := sqlmock.NewRows([]string{"id", "path", "root_folder", "hash"}).

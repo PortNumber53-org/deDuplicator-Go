@@ -28,11 +28,12 @@ func getRowLimitClause() string {
 
 // DuplicateGroup represents a group of duplicate files
 type DuplicateGroup struct {
-	Hash      string
-	Size      int64
-	Files     []string
-	Hosts     []string
-	TotalSize int64
+	Hash        string
+	Size        int64
+	Files       []string
+	Hosts       []string
+	RootFolders []string // root_folder of each file; empty for legacy rows
+	TotalSize   int64
 }
 
 // FindDuplicateGroups finds groups of duplicate files based on the provided options
@@ -102,7 +103,7 @@ func FindDuplicateGroups(ctx context.Context, db *sql.DB, hostname string, minSi
 
 	query += `
 		)
-		SELECT f.hash, f.path, f.hostname, f.size
+		SELECT f.hash, f.path, f.hostname, f.size, COALESCE(f.root_folder, '')
 		FROM duplicates d
 		JOIN files f ON f.hash = d.hash AND f.size = d.size
 	`
@@ -133,10 +134,10 @@ func FindDuplicateGroups(ctx context.Context, db *sql.DB, hostname string, minSi
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var hash, path, hostname string
+		var hash, path, hostname, rootFolder string
 		var size int64
 
-		if err := rows.Scan(&hash, &path, &hostname, &size); err != nil {
+		if err := rows.Scan(&hash, &path, &hostname, &size, &rootFolder); err != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -150,14 +151,16 @@ func FindDuplicateGroups(ctx context.Context, db *sql.DB, hostname string, minSi
 			currentHash = hash
 			currentSize = size
 			currentGroup = DuplicateGroup{
-				Hash:  hash,
-				Size:  size,
-				Files: make([]string, 0),
-				Hosts: make([]string, 0),
+				Hash:        hash,
+				Size:        size,
+				Files:       make([]string, 0),
+				Hosts:       make([]string, 0),
+				RootFolders: make([]string, 0),
 			}
 		}
 		currentGroup.Files = append(currentGroup.Files, path)
 		currentGroup.Hosts = append(currentGroup.Hosts, hostname)
+		currentGroup.RootFolders = append(currentGroup.RootFolders, rootFolder)
 		currentGroup.TotalSize += size
 	}
 

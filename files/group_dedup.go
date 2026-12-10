@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +36,7 @@ type FileLocation struct {
 	FriendlyPath string
 	RootFolder   string
 	Size         int64
+	LastHashedAt sql.NullTime
 	Priority     int
 	MemberIndex  int
 }
@@ -462,7 +464,7 @@ func getFileLocationsForHash(ctx context.Context, database *sql.DB, hash string,
 	}
 
 	query := `
-		SELECT f.hash, f.path, f.hostname, f.root_folder, f.size
+		SELECT f.hash, f.path, f.hostname, f.root_folder, f.size, f.last_hashed_at
 		FROM files f
 		WHERE f.hash = $1
 		AND f.size = $2
@@ -486,7 +488,7 @@ func getFileLocationsForHash(ctx context.Context, database *sql.DB, hash string,
 			return nil, err
 		}
 		var loc FileLocation
-		if err := rows.Scan(&loc.Hash, &loc.Path, &loc.Hostname, &loc.RootFolder, &loc.Size); err != nil {
+		if err := rows.Scan(&loc.Hash, &loc.Path, &loc.Hostname, &loc.RootFolder, &loc.Size, &loc.LastHashedAt); err != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -917,13 +919,130 @@ func replicateGroupCopy(ctx context.Context, database *sql.DB, task groupDedupeR
 		FriendlyPath: task.DstMember.FriendlyPath,
 		RootFolder:   task.DstMember.RootFolder,
 		Size:         task.Source.Size,
+		// recordGroupMirrorCopy stamped last_hashed_at with NOW().
+		LastHashedAt: sql.NullTime{Time: time.Now(), Valid: true},
 		Priority:     task.DstMember.Priority,
 		MemberIndex:  task.DstMember.Index,
 	}, nil
 }
 
+// The modification-time rule has no slack: last_hashed_at marks the start of
+// the read, so any later write must trigger a content check.
+
+// errGroupFileMissing reports that the file itself is gone, as opposed to an
+// error while checking it.
+var errGroupFileMissing = errors.New("file is missing")
+
+type groupFileState struct {
+	Size    int64
+	ModTime time.Time
+}
+
+// groupFileStateOnHost returns the size and modification time of a file on the
+// local host or on a remote host reached over ssh.
+func groupFileStateOnHost(ctx context.Context, hostname, fullPath string) (groupFileState, error) {
+	localHost, err := os.Hostname()
+	if err != nil {
+		return groupFileState{}, err
+	}
+	if strings.EqualFold(localHost, hostname) {
+		info, err := os.Stat(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return groupFileState{}, errGroupFileMissing
+			}
+			return groupFileState{}, err
+		}
+		if !info.Mode().IsRegular() {
+			return groupFileState{}, fmt.Errorf("path is not a regular file: %s", fullPath)
+		}
+		return groupFileState{Size: info.Size(), ModTime: info.ModTime()}, nil
+	}
+
+	quotedPath := shellEscape(fullPath)
+	command := fmt.Sprintf("test -f %s && stat -c '%%s %%Y' -- %s", quotedPath, quotedPath)
+	output, err := exec.CommandContext(ctx, "ssh", hostname, command).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return groupFileState{}, errGroupFileMissing
+		}
+		return groupFileState{}, fmt.Errorf("remote file check failed: %v", err)
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) < 2 {
+		return groupFileState{}, fmt.Errorf("unexpected remote stat output %q for %s", strings.TrimSpace(string(output)), fullPath)
+	}
+	size, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return groupFileState{}, fmt.Errorf("cannot parse remote size %q for %s: %v", fields[0], fullPath, err)
+	}
+	seconds, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return groupFileState{}, fmt.Errorf("cannot parse remote modification time %q for %s: %v", fields[1], fullPath, err)
+	}
+	return groupFileState{Size: size, ModTime: time.Unix(seconds, 0)}, nil
+}
+
+// groupFileHashOnHost computes the full-file SHA-256 of a file on the local
+// host or on a remote host reached over ssh.
+func groupFileHashOnHost(ctx context.Context, hostname, fullPath string) (string, error) {
+	localHost, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(localHost, hostname) {
+		return calculateFileHash(fullPath)
+	}
+
+	quotedPath := shellEscape(fullPath)
+	command := fmt.Sprintf("if command -v sha256sum >/dev/null 2>&1; then sha256sum -- %s; else shasum -a 256 -- %s; fi", quotedPath, quotedPath)
+	output, err := exec.CommandContext(ctx, "ssh", hostname, command).Output()
+	if err != nil {
+		return "", fmt.Errorf("remote hash failed: %v", err)
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 || len(fields[0]) != 64 {
+		return "", fmt.Errorf("unexpected remote hash output %q for %s", strings.TrimSpace(string(output)), fullPath)
+	}
+	return strings.ToLower(fields[0]), nil
+}
+
+// groupFileUnchanged reports whether the file on disk still matches the row
+// that dedupe-group is about to delete or keep. The size is checked first. When
+// the row has a hash timestamp and the file was not modified after it, the
+// stored hash is trusted. Otherwise the content hash is compared, so a stale
+// hash can never cause a file to be removed.
+func groupFileUnchanged(ctx context.Context, loc FileLocation) (bool, error) {
+	fullPath := filepath.Join(loc.RootFolder, loc.Path)
+	state, err := groupFileStateOnHost(ctx, loc.Hostname, fullPath)
+	if err != nil {
+		if errors.Is(err, errGroupFileMissing) {
+			return false, nil
+		}
+		return false, err
+	}
+	if state.Size != loc.Size {
+		return false, nil
+	}
+	// last_hashed_at is stamped when the read starts, so only a file whose last
+	// write ended before that moment can be trusted without re-reading it. This
+	// closes the window where a file is rewritten while it is being hashed.
+	if loc.LastHashedAt.Valid && state.ModTime.Before(loc.LastHashedAt.Time) {
+		return true, nil
+	}
+	if loc.Hash == "" {
+		return true, nil
+	}
+	actual, err := groupFileHashOnHost(ctx, loc.Hostname, fullPath)
+	if err != nil {
+		return false, err
+	}
+	return strings.EqualFold(actual, loc.Hash), nil
+}
+
 // verifyGroupKeepers refuses to continue unless every copy that must survive is
-// still on disk with its recorded size.
+// still on disk and unchanged since it was hashed.
 func verifyGroupKeepers(ctx context.Context, keepers []FileLocation) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
 	if err := ctx.Err(); err != nil {
@@ -933,7 +1052,7 @@ func verifyGroupKeepers(ctx context.Context, keepers []FileLocation) (resultErr 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		matches, err := groupFileMatchesRecordedSize(ctx, loc)
+		matches, err := groupFileUnchanged(ctx, loc)
 		if err != nil {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -941,53 +1060,34 @@ func verifyGroupKeepers(ctx context.Context, keepers []FileLocation) (resultErr 
 			return fmt.Errorf("could not verify keeper %s:%s/%s: %v", loc.HostName, loc.FriendlyPath, loc.Path, err)
 		}
 		if !matches {
-			return fmt.Errorf("refusing to remove duplicates because keeper is missing or its size changed: %s:%s/%s", loc.HostName, loc.FriendlyPath, loc.Path)
+			return fmt.Errorf("refusing to remove duplicates because keeper is missing or changed since it was hashed: %s:%s/%s", loc.HostName, loc.FriendlyPath, loc.Path)
 		}
 	}
 	return nil
 }
 
 func groupFileMatchesRecordedSize(ctx context.Context, loc FileLocation) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	fullPath := filepath.Join(loc.RootFolder, loc.Path)
-	localHost, err := os.Hostname()
+	state, err := groupFileStateOnHost(ctx, loc.Hostname, filepath.Join(loc.RootFolder, loc.Path))
 	if err != nil {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		return false, err
-	}
-	if strings.EqualFold(localHost, loc.Hostname) {
-		info, err := os.Stat(fullPath)
-		if err == nil {
-			return info.Mode().IsRegular() && info.Size() == loc.Size, nil
-		}
-		if os.IsNotExist(err) {
+		if errors.Is(err, errGroupFileMissing) {
 			return false, nil
 		}
 		return false, err
 	}
-
-	quotedPath := shellEscape(fullPath)
-	command := fmt.Sprintf("test -f %s && test \"$(stat -c %%s -- %s)\" -eq %d", quotedPath, quotedPath, loc.Size)
-	cmd := exec.CommandContext(ctx, "ssh", loc.Hostname, command)
-	err = cmd.Run()
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, fmt.Errorf("remote file check failed: %v", err)
+	return state.Size == loc.Size, nil
 }
 
 func removeGroupFile(ctx context.Context, loc FileLocation) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	unchanged, err := groupFileUnchanged(ctx, loc)
+	if err != nil {
+		return err
+	}
+	if !unchanged {
+		return fmt.Errorf("file is missing or its content changed since it was hashed")
 	}
 	fullPath := filepath.Join(loc.RootFolder, loc.Path)
 	localHost, err := os.Hostname()
@@ -1021,7 +1121,7 @@ func removeGroupFile(ctx context.Context, loc FileLocation) (resultErr error) {
 	}
 
 	quotedPath := shellEscape(fullPath)
-	command := fmt.Sprintf("test -f %s && test \"$(stat -c %%s -- %s)\" -eq %d && rm -- %s", quotedPath, quotedPath, loc.Size, quotedPath)
+	command := fmt.Sprintf("rm -- %s", quotedPath)
 	cmd := exec.CommandContext(ctx, "ssh", loc.Hostname, command)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

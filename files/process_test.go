@@ -56,7 +56,7 @@ func TestProcessStdinWithMockDB(t *testing.T) {
 	// Set up expectations for the host query
 	hostRows := sqlmock.NewRows([]string{"name"}).
 		AddRow("testhost")
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(hostname).
 		WillReturnRows(hostRows)
 
@@ -121,7 +121,7 @@ func TestProcessStdinHostNotFound(t *testing.T) {
 	hostname = strings.ToLower(hostname)
 
 	// Set up expectations for the host query to return no rows
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(hostname).
 		WillReturnError(sql.ErrNoRows)
 
@@ -176,7 +176,7 @@ func TestProcessStdinEmptyInput(t *testing.T) {
 	// Set up expectations for the host query
 	hostRows := sqlmock.NewRows([]string{"name"}).
 		AddRow("testhost")
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(hostname).
 		WillReturnRows(hostRows)
 
@@ -334,7 +334,7 @@ func TestProcessStdinWithMockDBNoHost(t *testing.T) {
 	hostname = strings.ToLower(hostname)
 
 	// Set up expectations for the host query with no results
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(hostname).
 		WillReturnError(sql.ErrNoRows)
 
@@ -388,7 +388,7 @@ func TestProcessStdinWithMockDBError(t *testing.T) {
 	hostname = strings.ToLower(hostname)
 
 	// Set up expectations for the host query with an error
-	mock.ExpectQuery("SELECT name FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
+	mock.ExpectQuery("SELECT hostname FROM hosts WHERE LOWER\\(hostname\\) = LOWER\\(\\$1\\)").
 		WithArgs(hostname).
 		WillReturnError(fmt.Errorf("database error"))
 

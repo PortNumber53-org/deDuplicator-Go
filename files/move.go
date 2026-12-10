@@ -287,6 +287,15 @@ func moveGroupDuplicatesContext(ctx context.Context, group duplicateMoveGroup, o
 	})
 
 	keeper := files[0]
+	// A missing local keeper would leave the group with no remaining copy, so
+	// skip the group instead of archiving every other local file.
+	if keeper.local {
+		if info, err := os.Stat(keeper.sourcePath); err != nil || !info.Mode().IsRegular() {
+			fmt.Printf("\nSkipping group %s: keeper %s is missing or not a regular file\n", group.Hash, keeper.path)
+			return 0, nil
+		}
+	}
+
 	hasLocalMove := false
 	for i := 1; i < len(files); i++ {
 		if err := ctx.Err(); err != nil {
@@ -321,16 +330,21 @@ func moveGroupDuplicatesContext(ctx context.Context, group duplicateMoveGroup, o
 			continue
 		}
 
-		// Create target path
+		// Create target path. A free name is chosen so an archived file is
+		// never replaced by a later copy that happens to share its path.
 		targetPath := filepath.Join(opts.TargetDir, files[i].host, archiveRelativePath(files[i].path))
-		targetDir := filepath.Dir(targetPath)
+		freeTarget, err := freeArchiveTarget(targetPath)
+		if err != nil {
+			return moved, err
+		}
+		targetDir := filepath.Dir(freeTarget)
 
 		if opts.DryRun {
 			fmt.Printf("Would move: %s (%s) [parent dir has %d files]\n  -> %s\n",
-				sourcePath, files[i].host, files[i].parentDirCount, targetPath)
+				sourcePath, files[i].host, files[i].parentDirCount, freeTarget)
 		} else {
 			fmt.Printf("Moving: %s (%s) [parent dir has %d files]\n  -> %s\n",
-				sourcePath, files[i].host, files[i].parentDirCount, targetPath)
+				sourcePath, files[i].host, files[i].parentDirCount, freeTarget)
 
 			// Create target directory
 			if err := ctx.Err(); err != nil {
@@ -348,7 +362,7 @@ func moveGroupDuplicatesContext(ctx context.Context, group duplicateMoveGroup, o
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			err := os.Rename(sourcePath, targetPath)
+			err := os.Rename(sourcePath, freeTarget)
 			if err != nil {
 				if err := ctx.Err(); err != nil {
 					return 0, err
@@ -356,7 +370,7 @@ func moveGroupDuplicatesContext(ctx context.Context, group duplicateMoveGroup, o
 				// If rename fails due to cross-device link, use rsync
 				if strings.Contains(err.Error(), "invalid cross-device link") {
 					// Use rsync to copy the file
-					cmd := exec.CommandContext(ctx, "rsync", "-a", "--remove-source-files", sourcePath, targetPath)
+					cmd := exec.CommandContext(ctx, "rsync", "-a", "--remove-source-files", sourcePath, freeTarget)
 					output, err := cmd.CombinedOutput()
 					if err != nil {
 						if err := ctx.Err(); err != nil {

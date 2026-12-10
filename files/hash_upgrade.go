@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"deduplicator/db"
 	"deduplicator/logging"
@@ -114,6 +115,7 @@ func UpgradeStoredHashes(ctx context.Context, sqldb *sql.DB, opts HashUpgradeOpt
 				fullPath = filepath.Join(rootFolder.String, dbPath)
 			}
 
+			hashStartedAt := time.Now()
 			fullHash, err := calculateFileHashContext(ctx, fullPath)
 			if err != nil {
 				if err := ctx.Err(); err != nil {
@@ -131,9 +133,9 @@ func UpgradeStoredHashes(ctx context.Context, sqldb *sql.DB, opts HashUpgradeOpt
 
 			if _, err := sqldb.ExecContext(ctx, `
 				UPDATE files
-				SET hash = $1, last_hashed_at = NOW()
-				WHERE id = $2
-			`, fullHash, id); err != nil {
+				SET hash = $1, last_hashed_at = $2
+				WHERE id = $3
+			`, fullHash, hashStartedAt, id); err != nil {
 				failed++
 				logging.ErrorLogger.Printf("Warning: Error updating full hash for %s: %v", fullPath, err)
 				continue

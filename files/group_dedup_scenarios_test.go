@@ -75,9 +75,11 @@ func expectGroupDedupeDuplicates(mock sqlmock.Sqlmock, members []scenarioGroupMe
 		WillReturnRows(sqlmock.NewRows([]string{"hash", "size", "count", "total_size"}).
 			AddRow(hash, size, len(copies), size*int64(len(copies))))
 
-	locationRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "root_folder", "size"})
+	locationRows := sqlmock.NewRows([]string{"hash", "path", "hostname", "root_folder", "size", "last_hashed_at"})
 	for _, file := range copies {
-		locationRows.AddRow(hash, file.Path, file.Hostname, file.RootFolder, size)
+		// Copies are treated as hashed just now, so the keeper check trusts the
+		// file timestamps instead of re-reading the content.
+		locationRows.AddRow(hash, file.Path, file.Hostname, file.RootFolder, size, time.Now())
 	}
 	mock.ExpectQuery("WHERE f.hash = \\$1").
 		WithArgs(hash, size).
@@ -120,7 +122,8 @@ func TestDedupeGroupTouchesBalancedHashWithoutFileChanges(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 2))
 
 	stubDir := t.TempDir()
-	writeStub(t, stubDir, "ssh", "#!/bin/sh\nexit 0\n")
+	// The remote keeper answers the size and mtime probe used by the keeper check.
+	writeStub(t, stubDir, "ssh", "#!/bin/sh\nprintf '5 1700000000\\n'\n")
 	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	if err := DeduplicateByGroup(context.Background(), database, GroupDedupeOptions{

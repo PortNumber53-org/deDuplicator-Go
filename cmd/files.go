@@ -211,7 +211,7 @@ func HandleFiles(ctx context.Context, database *sql.DB, args []string) (resultEr
 		largeFirst := hashCmd.Bool("large-first", false, "Process larger files before smaller files")
 		var priorityPaths repeatedStringFlag
 		hashCmd.Var(&priorityPaths, "path", "Friendly path or absolute root folder to process first (can be repeated)")
-		_ = hashCmd.Int("count", 0, "Process only N files (0 = unlimited)")
+		hashCount := hashCmd.Int("count", 0, "Process only N files (0 = unlimited)")
 
 		if err := hashCmd.Parse(args[1:]); err != nil {
 			fmt.Printf("Error: failed to parse hash command flags: %v\n", err)
@@ -261,6 +261,7 @@ func HandleFiles(ctx context.Context, database *sql.DB, args []string) (resultEr
 			FullHash:         *fullHash,
 			LargeFirst:       *largeFirst,
 			Paths:            []string(priorityPaths),
+			Count:            *hashCount,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -411,7 +412,7 @@ func HandleFiles(ctx context.Context, database *sql.DB, args []string) (resultEr
 		// Parse command flags
 		moveDupesCmd := flag.NewFlagSet(args[0], flag.ExitOnError)
 		target := moveDupesCmd.String("target", "", "Target directory to move duplicates to (required)")
-		dryRun := moveDupesCmd.Bool("dry-run", false, "Show what would be moved without making changes")
+		dryRun := moveDupesCmd.Bool("dry-run", false, "Show what would be moved without making changes (default: false, files are moved unless this flag is set)")
 		count := moveDupesCmd.Int("count", 0, "Limit the number of duplicate sets to process (0 = no limit)")
 		minSize := moveDupesCmd.String("min-size", "", "Minimum file size to consider (e.g., \"1M\", \"1.5G\", \"500K\")")
 

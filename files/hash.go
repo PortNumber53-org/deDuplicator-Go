@@ -229,16 +229,21 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 		return nil
 	}
 
+	// --count caps the number of files processed in this run.
+	limit := hashProcessingLimit(totalFiles, opts.Count)
+
 	// Create progress bar
-	bar := newProgressBar(totalFiles, "Processing files...",
+	bar := newProgressBar(limit, "Processing files...",
 		progressbar.OptionShowCount(),
 		progressbar.OptionSetWidth(15))
 
 	// Prepare update statement
+	// last_hashed_at records when the read starts, not when it ends, so
+	// dedupe-group can trust a file only if it was last written before hashing.
 	stmt, err := sqldb.PrepareContext(ctx, `
 		UPDATE files
-		SET hash = $1, last_hashed_at = NOW()
-		WHERE id = $2
+		SET hash = $1, last_hashed_at = $2
+		WHERE id = $3
 	`)
 	if err != nil {
 		return fmt.Errorf("error preparing statement: %v", err)
@@ -277,7 +282,7 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 	var lastPathPriority sql.NullInt64
 
 	// Track statistics
-	var processed, skipped int64
+	var processed, skipped, failed int64
 
 	prioritizePaths := len(priorityRootFolders) > 0
 	batchQuery := buildHashBatchQuery(whereClause, batchSize, hashBatchQueryOptions{
@@ -309,6 +314,9 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 		activeRows = rows
 		fileCount := 0
 		for rows.Next() {
+			if processed+skipped+failed >= limit {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				rows.Close()
@@ -346,6 +354,7 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 			logging.InfoLogger.Printf("Hashing file: %s", filepath.Base(dbPath))
 
 			// Calculate hash - this will block until the hash is complete or times out
+			hashStartedAt := time.Now()
 			hash, err := calculateFileHashContext(ctx, fullPath)
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -374,17 +383,20 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 						logging.InfoLogger.Printf("Warning: Error marking file as hash error: %v", dbErr)
 					}
 				}
+				failed++
 				bar.Add(1)
 				continue
 			}
 
 			// Update database
-			_, err = stmt.ExecContext(ctx, hash, id)
+			_, err = stmt.ExecContext(ctx, hash, hashStartedAt, id)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				logging.InfoLogger.Printf("Warning: Error updating hash for file %s: %v", dbPath, err)
+				failed++
+				bar.Add(1)
 				continue
 			}
 
@@ -407,6 +419,9 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 			return fmt.Errorf("error iterating rows: %v", err)
 		}
 
+		if processed+skipped+failed >= limit {
+			break
+		}
 		if fileCount < batchSize {
 			break
 		}
@@ -419,56 +434,61 @@ func HashFiles(ctx context.Context, sqldb *sql.DB, opts HashOptions) (resultErr 
 	return nil
 }
 
+// hashProcessingLimit returns how many files this run may process. A positive
+// count caps the total; zero or a negative count keeps the total.
+func hashProcessingLimit(totalFiles int64, count int) int64 {
+	if count > 0 && int64(count) < totalFiles {
+		return int64(count)
+	}
+	return totalFiles
+}
+
 // ListProblematicFiles lists files that have been marked with TIMEOUT_ERROR
-func ListProblematicFiles(ctx context.Context, db *sql.DB, hostname string) error {
-	// Get host information
-	var rootPath string
-	err := db.QueryRowContext(ctx, `
-		SELECT root_path
-		FROM hosts
-		WHERE LOWER(name) = LOWER($1)
-	`, hostname).Scan(&rootPath)
+func ListProblematicFiles(ctx context.Context, sqldb *sql.DB, hostname string) error {
+	host, err := db.GetHost(sqldb, hostname)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		// Callers may pass the OS hostname instead of the friendly name.
+		host, err = db.GetHostByHostname(sqldb, hostname)
+		if err != nil {
 			return fmt.Errorf("host not found: %s", hostname)
 		}
-		return fmt.Errorf("error getting host info: %v", err)
 	}
 
-	// Query for problematic files
+	// Query for problematic files. files.hostname stores the canonical
+	// hosts.hostname value, not the friendly name.
 	query := `
-		SELECT id, dbPath, size, last_hashed_at
+		SELECT id, path, size, last_hashed_at
 		FROM files
 		WHERE LOWER(hostname) = LOWER($1) AND hash = 'TIMEOUT_ERROR'
 		ORDER BY last_hashed_at DESC
 	`
 
-	rows, err := db.QueryContext(ctx, query, hostname)
+	rows, err := sqldb.QueryContext(ctx, query, host.Hostname)
 	if err != nil {
 		return fmt.Errorf("error querying problematic files: %v", err)
 	}
 	defer rows.Close()
 
-	// Count the results
 	var count int
-	// fmt.Println("Files marked as problematic (TIMEOUT_ERROR):")
-	// fmt.Println("--------------------------------------------")
-	// fmt.Printf("%-10s %-20s %-15s %s\n", "ID", "Last Attempt", "Size", "Path")
-	// fmt.Println("--------------------------------------------")
+	fmt.Printf("Files marked as problematic (TIMEOUT_ERROR) for host '%s':\n", host.Name)
+	fmt.Printf("%-8s %-15s %-20s %s\n", "ID", "SIZE", "LAST ATTEMPT", "PATH")
 
 	for rows.Next() {
 		var id int
 		var dbPath string
 		var size int64
-		var lastHashedAt time.Time
+		var lastHashedAt sql.NullTime
 
 		err := rows.Scan(&id, &dbPath, &size, &lastHashedAt)
 		if err != nil {
 			return fmt.Errorf("error scanning row: %v", err)
 		}
 
-		// Format the size in a human-readable way
-		// sizeStr calculation removed as it's not used when output is suppressed
+		lastAttempt := "never"
+		if lastHashedAt.Valid {
+			lastAttempt = lastHashedAt.Time.Format("2006-01-02 15:04:05")
+		}
+		fmt.Printf("%-8d %-15s %-20s %s\n", id, formatBytes(size), lastAttempt, dbPath)
 		count++
 	}
 
@@ -477,10 +497,10 @@ func ListProblematicFiles(ctx context.Context, db *sql.DB, hostname string) erro
 	}
 
 	if count == 0 {
-		// fmt.Println("No problematic files found.")
+		fmt.Println("No problematic files found.")
 	} else {
-		// fmt.Printf("\nFound %d problematic files.\n", count)
-		// fmt.Println("\nTo retry these files, use: dedupe hash --retry-problematic")
+		fmt.Printf("\nFound %d problematic files.\n", count)
+		fmt.Println("\nTo retry these files, use: deduplicator files hash --retry-problematic")
 	}
 
 	return nil
