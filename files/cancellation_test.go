@@ -3,9 +3,11 @@ package files
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"deduplicator/logging"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/DATA-DOG/go-sqlmock"
@@ -70,7 +72,6 @@ func TestFileCommandsAlreadyCancelled(t *testing.T) {
 		"list":    func(ctx context.Context, d *sql.DB) error { return FindDuplicates(ctx, d, DuplicateListOptions{}) },
 		"upgrade": func(ctx context.Context, d *sql.DB) error { return UpgradeStoredHashes(ctx, d, HashUpgradeOptions{}) },
 		"stdin":   ProcessStdin,
-		"workers": func(ctx context.Context, d *sql.DB) error { return ProcessFiles(ctx, d, "", FindOptions{}) },
 	}
 	for name, run := range commands {
 		t.Run(name, func(t *testing.T) {
@@ -144,31 +145,6 @@ func TestProcessStdinCancellationUnblocksRead(t *testing.T) {
 	timer := time.AfterFunc(100*time.Millisecond, cancel)
 	defer timer.Stop()
 	assertCancelled(t, ProcessStdin(ctx, d), m)
-}
-
-func TestProcessFilesCancellationReleasesFullQueues(t *testing.T) {
-	d, m, ctx, cancel := cancellationDB(t)
-	root := t.TempDir()
-	for i := 0; i < 100; i++ {
-		if err := os.WriteFile(filepath.Join(root, fmt.Sprint(i)), []byte("a"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m.ExpectQuery("SELECT hostname").WillReturnRows(sqlmock.NewRows([]string{"hostname"}).AddRow("test"))
-	m.ExpectQuery("SELECT id, name, root_path").WillReturnRows(sqlmock.NewRows([]string{"id", "name", "root_path"}).AddRow(1, "test", root))
-	m.ExpectBegin()
-	m.ExpectPrepare("INSERT INTO files")
-	// Wait long enough for producer and result channels to fill before cancellation.
-	m.ExpectPrepare("SELECT hash").ExpectQuery().WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).WillDelayFor(time.Second).WillReturnRows(sqlmock.NewRows([]string{"hash", "size", "mod_time"}))
-	m.ExpectRollback()
-	timer := time.AfterFunc(150*time.Millisecond, cancel)
-	defer timer.Stop()
-	start := time.Now()
-	err := ProcessFiles(ctx, d, root, FindOptions{NumWorkers: 1})
-	assertCancelled(t, err, m)
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("workers did not shut down promptly")
-	}
 }
 
 func TestHashCancellationIsNotInactivityTimeout(t *testing.T) {
@@ -303,9 +279,11 @@ func TestGroupDedupeCancelledReplicationKeepsAllOriginals(t *testing.T) {
 		{Index: 0, Hostname: hostname, HostName: "Local", RootFolder: root, FriendlyPath: "data"},
 		{Index: 1, Hostname: "remote", HostName: "Remote", RootFolder: "/data", FriendlyPath: "data"},
 	}
+	sum := sha256.Sum256([]byte("a"))
+	keeperHash := hex.EncodeToString(sum[:])
 	var locations []FileLocation
 	for _, name := range []string{"a", "b"} {
-		locations = append(locations, FileLocation{Hash: "hash", Size: 1, Path: name, Hostname: hostname, HostName: "Local", RootFolder: root, MemberIndex: 0, LastHashedAt: sql.NullTime{Time: time.Now().Add(time.Minute), Valid: true}})
+		locations = append(locations, FileLocation{Hash: keeperHash, Size: 1, Path: name, Hostname: hostname, HostName: "Local", RootFolder: root, MemberIndex: 0})
 	}
 	m.ExpectQuery("SELECT root_folder, hash").WithArgs(cancelArgument{cancel}, sqlmock.AnyArg(), "/data").WillDelayFor(time.Second).WillReturnRows(sqlmock.NewRows([]string{"root_folder", "hash"}))
 	_, err := processGroupDuplicates(ctx, d, locations, members, 2, GroupDedupeOptions{})

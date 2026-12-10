@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1] - 2026-12-10
+
+### Changed
+
+- **Removed the unused `ProcessFiles` ingest path**: it duplicated `files find`
+  with stale SQL and mixed friendly names with canonical hostnames.
+- Removed dead helpers and improved `files find` error reporting.
+
 ## [1.6.0] - 2026-12-10
 
 ### Fixed

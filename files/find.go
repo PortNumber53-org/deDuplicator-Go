@@ -35,7 +35,10 @@ func FindFiles(ctx context.Context, sqldb *sql.DB, opts FindOptions) (resultErr 
 	}
 	host, err := db.GetHostContext(ctx, sqldb, opts.Server)
 	if err != nil {
-		return fmt.Errorf("server not found: %s", opts.Server)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("server not found: %s: %w", opts.Server, err)
 	}
 	paths, err := host.GetPaths()
 	if err != nil {

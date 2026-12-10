@@ -266,34 +266,6 @@ func TestGroupDedupeTargetCopies(t *testing.T) {
 	}
 }
 
-func TestGroupFileMatchesRecordedSize(t *testing.T) {
-	root := t.TempDir()
-	path := "video.bin"
-	contents := []byte("family backup")
-	if err := os.WriteFile(filepath.Join(root, path), contents, 0644); err != nil {
-		t.Fatalf("write test file: %v", err)
-	}
-	localHost, err := os.Hostname()
-	if err != nil {
-		t.Fatalf("hostname: %v", err)
-	}
-
-	loc := FileLocation{Hostname: localHost, RootFolder: root, Path: path, Size: int64(len(contents))}
-	matches, err := groupFileMatchesRecordedSize(context.Background(), loc)
-	if err != nil || !matches {
-		t.Fatalf("matching file: matches=%v err=%v", matches, err)
-	}
-
-	loc.Size++
-	matches, err = groupFileMatchesRecordedSize(context.Background(), loc)
-	if err != nil {
-		t.Fatalf("changed-size check: %v", err)
-	}
-	if matches {
-		t.Fatal("file with changed size unexpectedly matched")
-	}
-}
-
 func TestRemoveGroupFileRefusesChangedSize(t *testing.T) {
 	root := t.TempDir()
 	path := "video.bin"

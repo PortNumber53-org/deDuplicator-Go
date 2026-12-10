@@ -201,11 +201,6 @@ func pathWithinDir(dir, path string) bool {
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// deduplicateGroup handles the deduplication of a single group of duplicate files
-func deduplicateGroup(group DuplicateGroup, rootPath string, opts DedupeOptions, db *sql.DB) error {
-	return deduplicateGroupContext(context.Background(), group, rootPath, opts, db)
-}
-
 func deduplicateGroupContext(ctx context.Context, group DuplicateGroup, rootPath string, opts DedupeOptions, db *sql.DB) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
 	if err := ctx.Err(); err != nil {

@@ -474,6 +474,9 @@ func ListProblematicFiles(ctx context.Context, sqldb *sql.DB, hostname string) e
 	fmt.Printf("%-8s %-15s %-20s %s\n", "ID", "SIZE", "LAST ATTEMPT", "PATH")
 
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var id int
 		var dbPath string
 		var size int64

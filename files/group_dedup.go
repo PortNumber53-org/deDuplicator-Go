@@ -1066,17 +1066,6 @@ func verifyGroupKeepers(ctx context.Context, keepers []FileLocation) (resultErr 
 	return nil
 }
 
-func groupFileMatchesRecordedSize(ctx context.Context, loc FileLocation) (bool, error) {
-	state, err := groupFileStateOnHost(ctx, loc.Hostname, filepath.Join(loc.RootFolder, loc.Path))
-	if err != nil {
-		if errors.Is(err, errGroupFileMissing) {
-			return false, nil
-		}
-		return false, err
-	}
-	return state.Size == loc.Size, nil
-}
-
 func removeGroupFile(ctx context.Context, loc FileLocation) (resultErr error) {
 	defer cancellationResult(ctx, &resultErr)
 	if err := ctx.Err(); err != nil {

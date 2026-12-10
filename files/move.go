@@ -199,11 +199,6 @@ func MoveDuplicates(ctx context.Context, db *sql.DB, opts DuplicateListOptions, 
 	return nil
 }
 
-// moveGroupDuplicates moves local duplicate files that are not the deterministic global keeper.
-func moveGroupDuplicates(group duplicateMoveGroup, opts MoveOptions, db *sql.DB, localHost string) (int64, error) {
-	return moveGroupDuplicatesContext(context.Background(), group, opts, db, localHost)
-}
-
 func moveGroupDuplicatesContext(ctx context.Context, group duplicateMoveGroup, opts MoveOptions, db *sql.DB, localHost string) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
