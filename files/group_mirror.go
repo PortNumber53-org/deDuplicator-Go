@@ -205,16 +205,11 @@ func MirrorGroup(ctx context.Context, database *sql.DB, opts GroupMirrorOptions)
 	// A traversal is useful even when every copy was already in place. Touch
 	// every hash that was considered so the next run can prioritize files that
 	// have never been visited or have gone the longest without a visit.
-	for _, hash := range orderedGroupMirrorHashes(hashLocations) {
-		if err := ctx.Err(); err != nil {
-			return err
+	if err := touchGroupHashes(ctx, database, orderedGroupMirrorHashes(hashLocations), members); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if err := touchGroupHash(ctx, database, hash, nil, members); err != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return fmt.Errorf("error updating traversal timestamp for hash %s: %v", hash, err)
-		}
+		return fmt.Errorf("error updating traversal timestamps: %v", err)
 	}
 
 	if ctx.Err() != nil {
@@ -226,6 +221,60 @@ func MirrorGroup(ctx context.Context, database *sql.DB, opts GroupMirrorOptions)
 	}
 	fmt.Println()
 	printGroupMirrorConflicts(ctx, conflicts)
+	return nil
+}
+
+// touchGroupHashes updates traversal timestamps for all considered hashes using
+// batched UPDATE statements instead of one query per hash.
+func touchGroupHashes(ctx context.Context, database *sql.DB, hashes []string, members []groupMember) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if len(hashes) == 1 {
+		return touchGroupHash(ctx, database, hashes[0], nil, members)
+	}
+
+	// Keep each statement well below PostgreSQL's bind-parameter limit.
+	const maxHashesPerStatement = 1000
+	var query strings.Builder
+	for start := 0; start < len(hashes); start += maxHashesPerStatement {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + maxHashesPerStatement
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		batch := hashes[start:end]
+
+		query.Reset()
+		query.WriteString("UPDATE files SET updated_at = NOW() WHERE hash IN (")
+		args := make([]interface{}, 0, len(batch)+len(members)*2)
+		argCount := 0
+		for i, hash := range batch {
+			if i > 0 {
+				query.WriteString(", ")
+			}
+			argCount++
+			fmt.Fprintf(&query, "$%d", argCount)
+			args = append(args, hash)
+		}
+
+		query.WriteString(") AND (")
+		for i, member := range members {
+			if i > 0 {
+				query.WriteString(" OR ")
+			}
+			fmt.Fprintf(&query, "(LOWER(hostname) = LOWER($%d) AND root_folder = $%d)", argCount+1, argCount+2)
+			args = append(args, member.Hostname, member.RootFolder)
+			argCount += 2
+		}
+		query.WriteString(")")
+
+		if _, err := database.ExecContext(ctx, query.String(), args...); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
